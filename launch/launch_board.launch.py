@@ -23,12 +23,17 @@ def generate_launch_description():
     # 如果共享目录里有 params.yaml, 就用它
     ota_params = [PARAMS] if os.path.isfile(PARAMS) else []
 
-    # bridge 默认连本地 mock-mqtt (1883)
+    # bridge 配置 - 连 Windows Python simulator broker
+    # topic 协议 v1.3: cart/{cart_id}/ota/xxx
     bridge_default = {
         'cloud_broker':  'localhost',
         'cloud_port':    1883,
         'cloud_tls':     False,
-        'device_id':     'cart-test',
+        'device_id':     'cart-0000001',
+        # OTA MQTT topic (与 Windows simulator 协议对齐)
+        'ota_app_topic':     'cart/cart-0000001/ota/app/version',
+        'ota_chassis_topic': 'cart/cart-0000001/ota/chassis/version',
+        'ota_status_topic':  'cart/cart-0000001/ota/status',
     }
 
     return LaunchDescription([

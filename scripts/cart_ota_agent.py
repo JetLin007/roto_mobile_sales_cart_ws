@@ -182,9 +182,12 @@ def _wait_healthy(timeout_s: float = None) -> bool:
 def process_request(req_path: Path) -> None:
     """处理一个 request.json。
 
-    关键时序（与容器内 OtaManagerNode 协作）：
-      1. 写 result.json = "success"  →  2. docker restart → 新容器进程读 result.json
-      所以 result.json 必须在 docker restart 之前落成，否则新进程看到的是旧状态。
+    正确时序（与容器内 OtaManagerNode 协作）：
+      1. docker restart  →  2. 等待容器健康  →  3. 写 result.json = "success"
+      然后 report_last_result() 会在下一次容器启动时读到正确的 final 状态。
+
+      如果先写 result.json 再 restart，restart 失败或健康检查超时的场景下
+      result.json 已经是 success 了，后续回滚逻辑可能被覆盖。
     """
     try:
         req = json.loads(req_path.read_text())
@@ -237,51 +240,46 @@ def process_request(req_path: Path) -> None:
         req_path.unlink(missing_ok=True)
         return
 
-    # --- 阶段 4：restart → 模拟耗时 → 写 result.json（或根据 MOCK_RESULT 覆盖）---
+    # --- 阶段 4：restart → 健康检查 → 写 result.json (先 restart 再写!) ---
     if MOCK_MODE:
-        # 模拟 restart + 健康检查的耗时
         log.info("[MOCK] docker restart %s", CONTAINER_NAME)
         time.sleep(1)
-        # 根据 MOCK_RESULT 决定最终结果
         final_status = MOCK_RESULT if MOCK_RESULT in (
             "success", "failed", "rollback_success", "rollback_failed"
         ) else "success"
-        # success 路径已经提前在前面写过 result.json 了，这里覆盖即可
         log.info("[MOCK] 健康检查通过 (final_status=%s)", final_status)
         write_result(req, final_status, f"[MOCK] installed {new_image}")
     else:
-        write_result(req, "success", f"installed {new_image}")
         cp = run(["docker", "restart", CONTAINER_NAME], timeout=60)
         if cp.returncode != 0:
             log.error("docker restart 失败: %s", cp.stderr.strip())
-            result = "rollback_failed"
-            msg = f"docker restart 失败，had_previous={had_previous}"
+            write_result(req, "rollback_failed",
+                         f"docker restart 失败，had_previous={had_previous}")
+        elif _wait_healthy():
+            log.info("OTA 成功，容器健康")
+            write_result(req, "success", f"installed {new_image}")
         else:
-            if _wait_healthy():
-                log.info("OTA 成功，容器健康")
-                result = None  # success 已写好，不需要再覆盖
-                msg = ""
-            else:
-                log.error("新容器健康检查超时，执行回滚")
-                # --- 回滚写 rollback → 再次 restart ---
-                if had_previous and docker_image_exists(IMAGE_PREVIOUS):
-                    cp2 = run(["docker", "tag", IMAGE_PREVIOUS, IMAGE_CURRENT], timeout=15)
-                    if cp2.returncode != 0:
-                        write_result(req, "rollback_failed",
-                                     f"回滚 tag 失败: {cp2.stderr.strip()}")
-                    else:
-                        write_result(req, "rollback_success", "rolled back to previous")
-                        cp3 = run(["docker", "restart", CONTAINER_NAME], timeout=60)
-                        if cp3.returncode != 0:
-                            write_result(req, "rollback_failed",
-                                         f"回滚重启失败: {cp3.stderr.strip()}")
-                        else:
-                            log.info("回滚成功，restart 请求已发送")
-                else:
+            log.error("新容器健康检查超时，执行回滚")
+            if had_previous and docker_image_exists(IMAGE_PREVIOUS):
+                cp2 = run(["docker", "tag", IMAGE_PREVIOUS, IMAGE_CURRENT], timeout=15)
+                if cp2.returncode != 0:
                     write_result(req, "rollback_failed",
-                                 "健康检查超时且无 previous 镜像可回滚")
-                result = None  # rollback 路径里已经写过 result.json
-                msg = ""
+                                 f"回滚 tag 失败: {cp2.stderr.strip()}")
+                else:
+                    cp3 = run(["docker", "restart", CONTAINER_NAME], timeout=60)
+                    if cp3.returncode != 0:
+                        write_result(req, "rollback_failed",
+                                     f"回滚重启失败: {cp3.stderr.strip()}")
+                    elif _wait_healthy():
+                        write_result(req, "rollback_success",
+                                     "rolled back to previous, container healthy")
+                        log.info("回滚成功")
+                    else:
+                        write_result(req, "rollback_failed",
+                                     "回滚重启后健康检查超时")
+            else:
+                write_result(req, "rollback_failed",
+                             "健康检查超时且无 previous 镜像可回滚")
 
     # 消费完删除 request，避免重复处理
     req_path.unlink(missing_ok=True)
