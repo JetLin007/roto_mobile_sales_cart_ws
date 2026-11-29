@@ -25,10 +25,15 @@ def generate_launch_description():
 
     # bridge 配置 - 连 Windows Python simulator broker
     # topic 协议 v1.3: cart/{cart_id}/ota/xxx
+    # 注意: cloud_username/cloud_password 显式设空 — Windows Python broker
+    # 不解析 CONNECT 里的 username/password 字段, 如果 bridge 发了会导致
+    # broker 偏移错位解析崩 → subscribe 立刻被断开 (2026-11-29 实测)
     bridge_default = {
-        'cloud_broker':  'localhost',
+        'cloud_broker':  '192.168.0.80',
         'cloud_port':    1883,
         'cloud_tls':     False,
+        'cloud_username': '',   # 空 = CONNECT flags 不设 username bit
+        'cloud_password': '',   # 空 = CONNECT flags 不设 password bit
         'device_id':     'cart-0000001',
         # OTA MQTT topic (与 Windows simulator 协议对齐)
         'ota_app_topic':     'cart/cart-0000001/ota/app/version',

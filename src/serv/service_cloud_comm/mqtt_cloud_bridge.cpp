@@ -66,17 +66,28 @@ public:
 
     // ===== MQTT 连接（paho-mqttpp3 1.5.0 可用 API）=====
     mqtt::connect_options opts;
-    opts.set_user_name(username);
-    opts.set_password(password);
+    // username/password 空时不调用 set_user_name/set_password —— paho 会在
+    // CONNECT flags 里设对应 bit 但 payload 里是空串；部分 broker 对这种
+    // "声称有 auth 但 payload 是空" 的 CONNECT 解析有问题 (Windows Python broker
+    // 之前就是因为这个 + 它没实现 username/password 字段解析 → offset 错位崩)。
+    if (!username.empty()) opts.set_user_name(username);
+    if (!password.empty()) opts.set_password(password);
     opts.set_keep_alive_interval(60);
     opts.set_clean_session(true);
     // TODO: paho.mqtt.cpp 1.5.0 未暴露 set_will / set_automatic_reconnect，
     //       这两项需要用底层 C API 或升级到 paho.mqtt.cpp 1.2.x 的 MQTTv5 版本
     //       （当前 C 库 1.3.14 支持，但 C++ wrapper 未封装）
 
-    mqtt::ssl_options ssl_opts;
-    ssl_opts.set_enable_server_cert_auth(true);
-    opts.set_ssl(ssl_opts);
+    // 只有 cloud_tls=True 才 set_ssl，否则 Windows Python broker (paho-mqtt broker)
+    // 在无 TLS 端口 (1883) 上收到 TLS 握手会直接断开，导致后续 subscribe 失败。
+    if (tls) {
+      mqtt::ssl_options ssl_opts;
+      ssl_opts.set_enable_server_cert_auth(true);
+      opts.set_ssl(ssl_opts);
+      RCLCPP_INFO(this->get_logger(), "TLS enabled with server cert auth");
+    } else {
+      RCLCPP_INFO(this->get_logger(), "TLS disabled (plain tcp)");
+    }
 
     // 首次 connect 失败不 terminate，让 connection_lost 回调兜底手动重连
     try {
@@ -89,11 +100,12 @@ public:
     }
 
     // 订阅函数（clean_session=true，重连后 paho 不会自动恢复订阅）
+    // QoS=0 最兼容 Windows Python paho-mqtt broker；生产可升级到 QoS=1。
     auto subscribe_ota = [this]() {
       try {
-        mqtt_client_->subscribe(ota_app_topic_, 1);
-        mqtt_client_->subscribe(ota_chassis_topic_, 1);
-        RCLCPP_INFO(this->get_logger(), "OTA topics subscribed");
+        mqtt_client_->subscribe(ota_app_topic_, 0);
+        mqtt_client_->subscribe(ota_chassis_topic_, 0);
+        RCLCPP_INFO(this->get_logger(), "OTA topics subscribed (QoS=0)");
       } catch (const std::exception & e) {
         RCLCPP_ERROR(this->get_logger(), "subscribe failed: %s", e.what());
       }
