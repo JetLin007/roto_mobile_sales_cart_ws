@@ -89,51 +89,62 @@ public:
       RCLCPP_INFO(this->get_logger(), "TLS disabled (plain tcp)");
     }
 
-    // 首次 connect 失败不 terminate，让 connection_lost 回调兜底手动重连
-    try {
-      mqtt_client_->connect(opts)->wait_for(std::chrono::seconds(10));
-      RCLCPP_INFO(this->get_logger(), "Connected to cloud MQTT %s", uri.c_str());
-    } catch (const mqtt::exception & e) {
-      RCLCPP_WARN(this->get_logger(),
-                  "Initial connect failed: %s — connection_lost will retry",
-                  e.what());
-    }
-
     // 订阅函数（clean_session=true，重连后 paho 不会自动恢复订阅）
-    // QoS=0 最兼容 Windows Python paho-mqtt broker；生产可升级到 QoS=1。
+    // 使用 async_subscribe() + token->wait_for() — 比 sync subscribe 更安全：
+    // sync subscribe 在 paho 内部线程遇到 broker disconnect 会 terminate，
+    // 但 async_subscribe 的 token 等待在我们的调用线程里，异常被 catch 到。
     auto subscribe_ota = [this]() {
       try {
-        mqtt_client_->subscribe(ota_app_topic_, 0);
-        mqtt_client_->subscribe(ota_chassis_topic_, 0);
-        RCLCPP_INFO(this->get_logger(), "OTA topics subscribed (QoS=0)");
+        // async_client::subscribe() 返回 token, wait_for() 在我们的线程里等,
+        // 异常被 catch 住不会 terminate
+        auto t1 = mqtt_client_->subscribe(ota_app_topic_, 0);
+        auto t2 = mqtt_client_->subscribe(ota_chassis_topic_, 0);
+        t1->wait_for(std::chrono::seconds(5));
+        t2->wait_for(std::chrono::seconds(5));
+        RCLCPP_INFO(this->get_logger(), "OTA topics subscribed (async, QoS=0)");
       } catch (const std::exception & e) {
         RCLCPP_ERROR(this->get_logger(), "subscribe failed: %s", e.what());
       }
     };
-    subscribe_ota();
 
-    // connection_lost 后手动指数退避重连 + 重订阅
-    static const int kBackoffMs[] = {1000, 2000, 5000, 10000, 30000};
-    static std::atomic<int> backoff_idx{0};
+    // 统一的 connect + subscribe 函数（带 retry）
+    // - 首次 connect 就失败时也要 retry（connection_lost 不会触发，因为根本没连上）
+    // - connection_lost 触发的 reconnect 也要 retry（不能只试一次）
+    auto connect_and_subscribe = [this, subscribe_ota, opts, uri]() {
+      int attempt = 0;
+      while (rclcpp::ok()) {
+        attempt++;
+        try {
+          mqtt_client_->connect(opts)->wait_for(std::chrono::seconds(10));
+          RCLCPP_INFO(this->get_logger(),
+                      "Connected to cloud MQTT %s (attempt #%d)", uri.c_str(), attempt);
+          subscribe_ota();
+          return;  // 成功
+        } catch (const std::exception & e) {
+          RCLCPP_WARN(this->get_logger(),
+                      "MQTT connect attempt #%d failed: %s — retry in 5s...",
+                      attempt, e.what());
+        }
+        // 退避等待：5s, 5s, 10s, 10s, 20s, ... 最大 30s
+        int backoff = std::min(5 * (1 << std::min(attempt - 1, 4)), 30);
+        std::this_thread::sleep_for(std::chrono::seconds(backoff));
+      }
+    };
+
+    // 先设 callback
     callback_handler_ = std::make_unique<MqttCallbackHandler>(
       [this](mqtt::const_message_ptr msg) { this->on_mqtt_message(msg); },
-      [this, subscribe_ota](const std::string & cause) {
-        RCLCPP_WARN(this->get_logger(), "Cloud MQTT lost: %s", cause.c_str());
-        int idx = backoff_idx++ % 5;
-        int delay_ms = 1000 << idx;  // 1s, 2s, 4s, 8s, 16s
-        std::thread([this, subscribe_ota, delay_ms]() {
-          std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-          try {
-            mqtt_client_->connect(mqtt::connect_options())->wait_for(std::chrono::seconds(10));
-            RCLCPP_INFO(this->get_logger(), "Cloud MQTT reconnected");
-            subscribe_ota();
-            backoff_idx.store(0);  // 重连成功后重置退避
-          } catch (const std::exception & e) {
-            RCLCPP_ERROR(this->get_logger(), "Reconnect failed: %s", e.what());
-          }
-        }).detach();
+      [this, connect_and_subscribe](const std::string & cause) {
+        RCLCPP_WARN(this->get_logger(), "Cloud MQTT lost: %s — reconnecting...", cause.c_str());
+        // connection_lost 触发时 paho 已经自动重连了底层 socket，但
+        // async_client 可能需要我们显式 connect() 才能恢复 callback。
+        // 用统一的 retry loop。
+        std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
       });
     mqtt_client_->set_callback(*callback_handler_);
+
+    // 首次 connect + subscribe（带 retry loop，永不放弃直到连上）
+    std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
 
     sub_bms_ = this->create_subscription<robot_msgs::msg::BatteryStatus>(
       "/battery/status", 10,
@@ -262,7 +273,7 @@ private:
   void publish_mqtt(const std::string & topic, const json & j) {
     try {
       auto msg = mqtt::make_message(topic, j.dump());
-      msg->set_qos(1);
+      msg->set_qos(0);   // QoS=0 最兼容 Windows Python broker (避免 PUBACK + route 时序 bug)
       mqtt_client_->publish(msg);
     } catch (const std::exception & e) {
       RCLCPP_ERROR(this->get_logger(), "MQTT publish failed: %s", e.what());

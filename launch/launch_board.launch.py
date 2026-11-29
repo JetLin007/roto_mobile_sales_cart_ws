@@ -30,7 +30,7 @@ def generate_launch_description():
     # broker 偏移错位解析崩 → subscribe 立刻被断开 (2026-11-29 实测)
     bridge_default = {
         'cloud_broker':  '192.168.0.80',
-        'cloud_port':    1883,
+        'cloud_port':    1884,
         'cloud_tls':     False,
         'cloud_username': '',   # 空 = CONNECT flags 不设 username bit
         'cloud_password': '',   # 空 = CONNECT flags 不设 password bit
