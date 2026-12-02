@@ -83,6 +83,21 @@ bool OtaCore::do_download(const OtaRequest & req, std::string & local_path,
   local_path = opts_.download_dir + "/" + url_to_filename(req.url);
   const std::string part_path = local_path + ".part";
 
+  // ★ 跳过已下载文件：如果 local_path 已存在且 size > 0，直接用
+  {
+    std::error_code ec_check;
+    if (fs::exists(local_path, ec_check) && fs::file_size(local_path, ec_check) > 0) {
+      std::fprintf(stderr, "[ota_core] do_download: skipping, already exists: %s (%zu bytes)\n",
+                   local_path.c_str(), fs::file_size(local_path, ec_check));
+      return true;
+    }
+  }
+  // 清理残留 .part
+  {
+    std::error_code ec_rm;
+    fs::remove(part_path, ec_rm);
+  }
+
   // 打开临时文件写入
   FILE * fp = std::fopen(part_path.c_str(), "wb");
   if (!fp) {
@@ -121,8 +136,8 @@ bool OtaCore::do_download(const OtaRequest & req, std::string & local_path,
   curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
   // 超时与限速
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, opts_.connect_timeout_ms);
-  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);   // 放宽: 2min 内持续低速才超时
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 100L);   // 放宽: 100B/s 以下才算低速
   if (opts_.max_speed_bytes_sec > 0) {
     curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE,
                      static_cast<curl_off_t>(opts_.max_speed_bytes_sec));

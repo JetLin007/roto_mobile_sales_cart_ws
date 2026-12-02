@@ -74,9 +74,7 @@ public:
     if (!password.empty()) opts.set_password(password);
     opts.set_keep_alive_interval(60);
     opts.set_clean_session(true);
-    // TODO: paho.mqtt.cpp 1.5.0 未暴露 set_will / set_automatic_reconnect，
-    //       这两项需要用底层 C API 或升级到 paho.mqtt.cpp 1.2.x 的 MQTTv5 版本
-    //       （当前 C 库 1.3.14 支持，但 C++ wrapper 未封装）
+    opts.set_automatic_reconnect(false);  // 关 paho 内部 auto-reconnect，避免和我们的 retry loop 并发
 
     // 只有 cloud_tls=True 才 set_ssl，否则 Windows Python broker (paho-mqtt broker)
     // 在无 TLS 端口 (1883) 上收到 TLS 握手会直接断开，导致后续 subscribe 失败。
@@ -107,10 +105,14 @@ public:
       }
     };
 
-    // 统一的 connect + subscribe 函数（带 retry）
-    // - 首次 connect 就失败时也要 retry（connection_lost 不会触发，因为根本没连上）
-    // - connection_lost 触发的 reconnect 也要 retry（不能只试一次）
-    auto connect_and_subscribe = [this, subscribe_ota, opts, uri]() {
+    // 统一的 connect + subscribe 函数（带 retry + atomic guard）
+    // - 首次 connect 失败时 retry（connection_lost 不会触发，因为根本没连上）
+    // - connection_lost 触发的 reconnect 也 retry
+    // - atomic<bool> 防止 connection_lost 和首次启动同时 spawn 两个线程并发 connect
+    std::atomic<bool> connecting_{false};
+    auto connect_and_subscribe = [this, subscribe_ota, opts, uri, &connecting_]() {
+      bool expected = false;
+      if (!connecting_.compare_exchange_strong(expected, true)) return;
       int attempt = 0;
       while (rclcpp::ok()) {
         attempt++;
@@ -119,16 +121,17 @@ public:
           RCLCPP_INFO(this->get_logger(),
                       "Connected to cloud MQTT %s (attempt #%d)", uri.c_str(), attempt);
           subscribe_ota();
-          return;  // 成功
+          connecting_.store(false);
+          return;
         } catch (const std::exception & e) {
           RCLCPP_WARN(this->get_logger(),
                       "MQTT connect attempt #%d failed: %s — retry in 5s...",
                       attempt, e.what());
         }
-        // 退避等待：5s, 5s, 10s, 10s, 20s, ... 最大 30s
         int backoff = std::min(5 * (1 << std::min(attempt - 1, 4)), 30);
         std::this_thread::sleep_for(std::chrono::seconds(backoff));
       }
+      connecting_.store(false);
     };
 
     // 先设 callback
