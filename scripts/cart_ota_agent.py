@@ -188,12 +188,23 @@ def process_request(req_path: Path) -> None:
 
       如果先写 result.json 再 restart，restart 失败或健康检查超时的场景下
       result.json 已经是 success 了，后续回滚逻辑可能被覆盖。
+
+    防重入：函数入口立即把 request.json rename 成 .processing（原子操作），
+    防止容器重启后新实例再次 poll 到同一个 request.json 重复处理。
     """
+    # ★ 原子抢占：rename 为 .processing，防止重入
+    processing_path = req_path.with_suffix(".processing")
     try:
-        req = json.loads(req_path.read_text())
+        req_path.rename(processing_path)
+    except FileNotFoundError:
+        log.info("request.json 已被抢占或清理，跳过")
+        return
+
+    try:
+        req = json.loads(processing_path.read_text())
     except Exception as e:
         log.error("解析 request.json 失败: %s", e)
-        req_path.unlink(missing_ok=True)
+        processing_path.unlink(missing_ok=True)
         return
 
     ota_task_id = req.get("ota_task_id", "")
@@ -204,7 +215,7 @@ def process_request(req_path: Path) -> None:
     new_image = load_or_pull(req)
     if not new_image:
         write_result(req, "failed", "load/pull image failed")
-        req_path.unlink(missing_ok=True)
+        processing_path.unlink(missing_ok=True)
         return
 
     # --- 阶段 2：校验 OCI label revision（防镜像掉包）---
@@ -237,8 +248,15 @@ def process_request(req_path: Path) -> None:
         tag_err = cp.stderr.strip()
     if not tag_ok:
         write_result(req, "failed", f"tag current 失败: {tag_err}")
-        req_path.unlink(missing_ok=True)
+        processing_path.unlink(missing_ok=True)
         return
+
+    # ★ 额外：显式保留版本号 tag（方便 ota_verify.sh 检查 + 调试）
+    target_version = req.get("target_version", "")
+    version_tag = f"roto-cart:{target_version}" if target_version else None
+    if version_tag:
+        run(["docker", "tag", new_image, version_tag], timeout=15)
+        log.info("已为新镜像打版本 tag: %s", version_tag)
 
     # --- 阶段 4：restart → 健康检查 → 写 result.json (先 restart 再写!) ---
     if MOCK_MODE:
@@ -281,8 +299,8 @@ def process_request(req_path: Path) -> None:
                 write_result(req, "rollback_failed",
                              "健康检查超时且无 previous 镜像可回滚")
 
-    # 消费完删除 request，避免重复处理
-    req_path.unlink(missing_ok=True)
+    # 消费完删除 request（已 rename 成 .processing），避免重复处理
+    processing_path.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -292,14 +310,21 @@ def main() -> None:
     else:
         log.info("cart-ota-agent 启动，监听 %s", REQUEST_FILE)
     OTA_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 启动时清理上次 agent 崩溃留下的 .processing 文件
+    for stale in OTA_DIR.glob("*.processing"):
+        log.warning("清理残留 .processing 文件: %s", stale.name)
+        stale.unlink(missing_ok=True)
+
     while True:
         if REQUEST_FILE.is_file():
             try:
                 process_request(REQUEST_FILE)
             except Exception as e:
                 log.exception("处理 request 异常: %s", e)
-                # 异常时也清理 request，避免死循环
+                # 异常时也清理，避免死循环（可能已 rename 成 .processing）
                 REQUEST_FILE.unlink(missing_ok=True)
+                REQUEST_FILE.with_suffix(".processing").unlink(missing_ok=True)
         time.sleep(POLL_INTERVAL)
 
 
