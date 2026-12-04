@@ -22,3 +22,47 @@ bash scripts/ota_run.sh /opt/roto_ws/data/ota/cache/manifest-v1.2.0.json
 #
 # 3. 验证 (宿主 docker + 容器内自动 report_last_result)
 bash scripts/ota_verify.sh --target 1.2.0
+
+#################################################################
+# 应该看到这样：
+docker images | grep roto-cart
+# roto-cart  current   0b6948b5005d   ← 正在跑
+# roto-cart  previous  52a52c6eda2b   ← 回滚位
+
+# 容器 & Agent 都在跑
+docker ps --filter name=roto-builder
+systemctl status cart-ota-agent
+
+
+# 1. 容器在跑？
+docker ps --filter name=roto-builder --format "{{.Status}}"
+# Up N minutes → ✅；Exited → ❌；没输出 → 容器不存在
+
+# 2. 容器内进程在跑？
+docker exec roto-builder ps aux 2>/dev/null | grep -E "comm_mqtt_cloud|app_ota_manager"
+# 同时看到两个进程 → ✅；少一个或没有 → ❌
+
+# 3. Bridge 连对 broker？（最关键）
+docker logs roto-builder --since 10s 2>&1 | grep "Connected to cloud"
+# Connected to cloud MQTT tcp://192.168.0.80:1885 (attempt #1) → ✅
+# 如果看到 localhost:1883 或 cart-test → install 缓存旧参数
+
+# 4. Bridge 订阅了 OTA topic？
+docker logs roto-builder --since 10s 2>&1 | grep "OTA topics subscribed"
+# OTA topics subscribed (async, QoS=0) → ✅
+
+# 5. 一条命令全搞定
+docker logs roto-builder --since 30s 2>&1 | grep -v crashpad | grep -E "Connected to cloud|OTA topics|subscribe fail|rejected|lost|Exec format" | tail -5
+
+docker exec roto-builder bash -c "
+source /opt/ros/humble/setup.bash && source /ws/install/setup.bash
+echo '=== node list ==='
+ros2 node list 2>&1
+echo ''
+echo '=== Bridge 参数 ==='
+ros2 param get /service_cloud_comm cloud_broker 2>&1
+ros2 param get /service_cloud_comm device_id 2>&1
+echo ''
+echo '=== Bridge topic ==='
+ros2 topic list | grep ota
+"
