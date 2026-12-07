@@ -1,38 +1,49 @@
 ---
 name: rk-docker-ota-verify
-description: End-to-end Docker image OTA verify on RK3576 with Windows MQTT broker. Trigger words include OTA verify vX.Y.Z, test roto-cart OTA, validate OTA pipeline on RK hardware. Do not use for local docker build or simulator-only testing.
+description: End-to-end Docker image OTA verify on RK3576/RK3588 with Windows MQTT broker. Trigger words include OTA verify vX.Y.Z, test roto-cart OTA, validate OTA pipeline on RK hardware. Do not use for local docker build or simulator-only testing.
 ---
 
 # RK Docker 镜像 OTA 闭环验证
 
-在 RK3576 宿主 + Docker 容器 roto-builder + Windows Python broker 上，端到端验证 roto-cart 镜像 OTA 从 MQTT publish → 下载 → sha256 + Ed25519 校验 → docker load → 容器重启 → 状态上报的完整链路。
+在 RK3576 / RK3588 宿主 + Docker 容器 roto-builder（镜像 `roto-cart:<VER>`，自包含）+ Windows Python broker 上，端到端验证 roto-cart 镜像 OTA 从 MQTT publish → 下载 → sha256 + Ed25519 校验 → docker load → 容器重启 → 状态上报的完整链路。
+
+镜像为 `Dockerfile` 多阶段构建产物：`install/`（全量 ROS 包）、paho 全套运行库、`launch/`、`scripts/cart_ota_agent.py` 全部内置，**运行时不挂载 `/ws`**。
 
 ## 前置条件
 
 | 项 | 值 |
 |---|---|
-| RK wlan0 | 192.168.0.194 |
+| RK 宿主 IP | 以实际为准（`hostname -I`），历史上用过 192.168.0.194 / 192.168.0.106 |
 | Windows IP | 192.168.0.80 |
-| Broker | 192.168.0.80:1885 (Python `mqtt_broker.py`) |
-| 宿主 OTA 共享目录 | `/opt/roto_ws/data/ota/` |
-| Bridge launch 文件 | `/data/workspace/roto_mobile_sales_cart_ws/launch/launch_board.launch.py` |
+| Broker | 192.168.0.80:1885（Python `mqtt_broker.py`，必须 bind `0.0.0.0` 而非 `127.0.0.1`） |
+| 宿主 OTA 共享目录 | `/opt/roto_ws/data/ota/`（唯一需要挂载进容器的目录） |
+| Bridge launch 文件 | 镜像内 `/opt/roto_ws/launch/launch_board.launch.py`（源码在 `launch/`，改后需重新 build） |
 | Ed25519 私钥 | `/opt/roto_ws/data/ota/cache/ed25519_priv.pem` |
 | Container | `roto-builder` |
-| Docker 镜像名 | `roto-cart:<TARGET_VERSION>` |
+| Docker 镜像名 | `roto-cart:<TARGET_VERSION>`（自包含） |
+| 启动参数 | `--network host --privileged --shm-size=1g`，**不挂 `/ws`**，**不设 `ROS_LOCALHOST_ONLY`** |
 
-## ⚠️ 三个必踩的坑（不处理直接 publish 一定失败）
+## ⚠️ 四个必踩的坑（不处理直接 publish 一定失败）
 
-### 坑 1：ROS install 目录缓存旧 Bridge 参数
+### 坑 1：launch / 源码改动必须重新 build 镜像
 
-launch 源文件改了 `cloud_broker`/`cloud_port`/`device_id`，但容器内 `/ws/install` 目录可能还有旧缓存。**每次改 launch 文件后必须重启容器**：
+`install/` 和 `launch/` 都是 build 时 COPY 进镜像的，容器内改源码或改 launch **不生效**，`docker restart` 也没用。
 
 ```bash
-docker restart roto-builder
-sleep 8
-# 验证 Bridge 进程参数（看到 localhost:1883 就是没修好）
-docker top roto-builder -eo pid,cmd 2>/dev/null | grep comm_mqtt_cloud
+# 改完源码或 launch 后：重新构建 + 重建容器
+docker build --progress=plain -t roto-cart:<VER> -f Dockerfile .
+
+docker rm -f roto-builder
+docker run -d --name roto-builder --network host --privileged \
+  --shm-size=1g --restart=unless-stopped \
+  -v /opt/roto_ws/data/ota:/opt/roto_ws/data/ota \
+  -v /etc/localtime:/etc/localtime:ro \
+  roto-cart:<VER>
+
+sleep 40
 # 验证 Bridge 连上正确 broker
-docker logs roto-builder --since 10s 2>&1 | grep "Connected to cloud MQTT"
+docker logs roto-builder --since 60s 2>&1 | grep -v crashpad | \
+  grep -E "Connected to cloud MQTT|OTA topics subscribed"
 # 期望: Connected to cloud MQTT tcp://192.168.0.80:1885
 ```
 
@@ -85,6 +96,19 @@ SHA="从 Windows manifest 抄的"
 SIG="从 Windows manifest 抄的"
 # → Bridge sha256 mismatch / Ed25519 verify failed
 ```
+
+### 坑 4：不要设 `-e ROS_LOCALHOST_ONLY=1`
+
+该变量会让 CycloneDDS 只绑定回环网卡 `lo`，而 `lo` 不支持组播 → 节点创建失败 → Bridge 直接 `exit code -6`：
+
+```
+selected interface "lo" is not multicast-capable: disabling multicast
+Failed to find a free participant index for domain 0
+rmw_create_node: failed to create domain, error Error
+terminate called after throwing an instance of 'rclcpp::exceptions::RCLError'
+```
+
+需要限制 DDS 网卡时用 `CYCLONEDDS_URI` 显式配置指定网卡，不要用这个环境变量。
 
 ## 完整流程（每次换版本号，按顺序执行）
 
@@ -199,7 +223,7 @@ done
 ```
 comm_mqtt_cloud: OTA command forwarded: task=task-xxx ver=X.Y.Z
 app_ota: stage=0 progress=0 result=0 ota start
-app_ota: stage=0 progress=NN result=0 downloading    ← 每 10-15s 涨 1%
+app_ota: stage=0 progress=NN result=0 downloading    ← 每个百分比只上报 1 条（已去重）
 app_ota: stage=1 progress=50 result=0 download done, verifying
 app_ota: stage=2 progress=75 result=0 verify done, handing off
 app_ota: stage=2 progress=90 result=0 waiting for host agent
@@ -426,6 +450,8 @@ Docker 兼容性只看 **CPU 架构** + **OS**，不看 SoC 型号。所以：
 - MQTT 协议 **零改动**
 - 要改的全是**部署参数**
 
+> 下文示例中的 `192.168.0.194` 是历史板子的 IP，`cart-0000001` 是历史 device_id。移植到新板时统一替换为新板实际 IP 与新 device_id，且必须与 `launch/launch_board.launch.py` 里的 `device_id` / 三个 topic 完全一致。
+
 ### 阶段 0：RK3588 宿主准备（一次性）
 
 | 步骤 | 命令 / 说明 | 验证 |
@@ -472,17 +498,28 @@ rsync -av --exclude=build --exclude=install --exclude=.git \
 
 ### 阶段 3：Docker 镜像准备
 
-```bash
-# 方式 A: 从 RK3576 save 过来（最快，5min）
-# RK3576 上:
-docker save roto-cart:1.0.4 roto-builder-fixed | gzip -1 > /tmp/rk3576-images.tar.gz
-scp /tmp/rk3576-images.tar.gz root@<RK3588_IP>:/tmp/
-# RK3588 上:
-docker load -i /tmp/rk3576-images.tar.gz
+优先在**目标板本地 build**，保证 paho 库与 Bridge 二进制出自同一次编译（ABI 一致性）。RK3576 → RK3588 同为 aarch64，理论上可 save/load 复用，但前提是那份镜像是自包含的。
 
-# 方式 B: RK3588 上自己 build（10min）
+```bash
 cd /data/workspace/roto_mobile_sales_cart_ws
-docker build -t roto-builder-fixed -f Dockerfile .
+
+# 方式 A（推荐）: 在 RK3588 上自己 build
+bash scripts/build_image.sh -t <VER>          # 产出 roto-cart:<VER>-arm64
+# 或
+docker build --progress=plain -t roto-cart:<VER> -f Dockerfile .
+
+# 方式 B: 从另一台同架构板子搬自包含镜像
+# 源板:
+docker save roto-cart:<VER> | gzip -1 > /tmp/roto-cart-<VER>.tar.gz
+scp /tmp/roto-cart-<VER>.tar.gz root@<新板IP>:/tmp/
+# 新板:
+docker load -i /tmp/roto-cart-<VER>.tar.gz
+
+# 验证镜像完整（三条都要 OK）
+docker run --rm --entrypoint sh roto-cart:<VER> -c '
+  test -x /opt/roto_ws/install/service_cloud_comm/lib/service_cloud_comm/comm_mqtt_cloud && echo "bridge OK";
+  test -x /opt/roto_ws/install/service_ota_app/lib/service_ota_app/app_ota_manager_node && echo "ota OK";
+  ldconfig -p | grep -c paho'
 ```
 
 ### 阶段 4：起容器 + health check
@@ -490,18 +527,20 @@ docker build -t roto-builder-fixed -f Dockerfile .
 ```bash
 cd /data/workspace/roto_mobile_sales_cart_ws
 
+docker rm -f roto-builder 2>/dev/null
 docker run -d --name roto-builder --network host --privileged \
-  --restart=unless-stopped \
-  -v /data/workspace/roto_mobile_sales_cart_ws:/ws \
+  --shm-size=1g --restart=unless-stopped \
   -v /opt/roto_ws/data/ota:/opt/roto_ws/data/ota \
   -v /etc/localtime:/etc/localtime:ro \
-  roto-builder-fixed
+  roto-cart:<VER>
 
-sleep 12
+sleep 40
 bash scripts/ota_health.sh
-# PASS=xx  FAIL=0 → ✅ 可以 proceed
+# PASS=7 FAIL=0 → ✅ 可以 proceed（comm_mqtt_private 的 WARN 可忽略）
 # FAIL>0 → 看 [FAIL] 行修复
 ```
+
+> `--shm-size=1g` 是 CycloneDDS 共享内存发现需要的；缺了可能报 participant index 相关错误。
 
 ### 阶段 5：HAL 驱动 smoke test（关键！）
 
@@ -593,7 +632,11 @@ docker images roto-cart --format "{{.Tag}} {{.ID}}" | grep current
 ## 已知问题
 
 1. ~~**容器 RestartPolicy=no** — 断电重启后容器不自动拉起~~ → ✅ 已修复（`docker update --restart=unless-stopped` + 脚本已更新）
-2. **Windows broker keepalive 踢 client** — Bridge 每 2-3min 被断开，已自动重连但期间 publish 会丢
-3. **result.json 只保留最后一次** — 没有 OTA 历史
-4. **CURLOPT_LOW_SPEED_TIME=120s** — 建议调到 300s 或加重试
-5. **Bridge respawn 未配置** — 容器内 ROS launch 没有 respawn=True，Bridge 崩了不会自动重启
+2. ~~**Bridge 订阅后 segfault（exit -11）** — 构造函数内 `std::atomic<bool> connecting_` 被 lambda 引用捕获，线程活过栈帧~~ → ✅ 已修复（改为成员变量）
+3. ~~**每个百分比重复上报几十条** — OtaCore 每分片回调都 publish~~ → ✅ 已修复（`publish_status` 按 task/stage/progress/result 去重）
+4. ~~**安装时容器重启导致 PC 收不到 100% SUCCESS**~~ → ✅ 已修复（Bridge 缓存最后一条 OtaStatus，重连后 `resend_last_status()` 补发）
+5. **Windows broker keepalive 踢 client** — Bridge 每 2-3min 被断开，已自动重连但期间 publish 会丢
+6. **result.json 只保留最后一次** — 没有 OTA 历史
+7. **CURLOPT_LOW_SPEED_TIME=120s** — 建议调到 300s 或加重试
+8. **Bridge respawn 未配置** — 容器内 ROS launch 没有 respawn=True，Bridge 崩了不会自动重启
+9. **断电后 Docker 可能丢容器记录** — 曾出现 `docker ps -a` 查不到 roto-builder、只剩镜像；恢复靠 `docker run` 重建（镜像与宿主 `/opt/roto_ws/data/ota` 保留）

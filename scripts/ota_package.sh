@@ -30,10 +30,21 @@ CONTAINER="${OTA_CONTAINER:-roto-builder}"
 OUT_DIR="${OTA_OUT_DIR:-/opt/roto_ws/data/ota/cache}"
 VERSION=""
 PRIV_KEY=""
+FROM_IMAGE=""   # 非空则直接 docker save 该镜像，跳过 docker commit
 SIGN_ONLY=0  # 已存在 tarball，只算 sha256 + 签名
 
 usage() {
-  sed -n '2,22p' "$0"
+  cat <<'USAGE'
+用法: bash scripts/ota_package.sh [选项]
+
+  -c, --container NAME    要 commit 的容器（默认 roto-builder）
+  -i, --from-image IMAGE  直接从已有镜像打包，跳过 docker commit（推荐用于构建产物）
+  -v, --version VER       版本号（默认镜像 tag → git describe → 时间戳）
+  -o, --out-dir DIR       输出目录（默认 /opt/roto_ws/data/ota/cache）
+  -k, --priv-key PEM      Ed25519 私钥（默认 <out-dir>/ed25519_priv.pem）
+  -s, --sign-only         复用已有 tarball，只算 sha256 + 签名
+  -h, --help              显示本帮助
+USAGE
   exit "${1:-0}"
 }
 
@@ -42,6 +53,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage 0 ;;
     -c|--container)    CONTAINER="$2"; shift 2 ;;
+    -i|--from-image)   FROM_IMAGE="$2"; shift 2 ;;
     -v|--version)      VERSION="$2"; shift 2 ;;
     -o|--out-dir)      OUT_DIR="$2"; shift 2 ;;
     -k|--priv-key)     PRIV_KEY="$2"; shift 2 ;;
@@ -55,13 +67,22 @@ command -v docker   >/dev/null 2>&1 || { echo "❌ docker 未安装"; exit 1; }
 command -v openssl  >/dev/null 2>&1 || { echo "❌ openssl 未安装"; exit 1; }
 
 if [[ "$SIGN_ONLY" -eq 0 ]]; then
-  docker ps --filter "name=${CONTAINER}" --format '{{.Names}}' | grep -q "${CONTAINER}" \
-    || { echo "❌ 容器 ${CONTAINER} 没在跑 (docker ps)"; exit 1; }
+  if [[ -n "$FROM_IMAGE" ]]; then
+    docker image inspect "${FROM_IMAGE}" >/dev/null 2>&1 \
+      || { echo "❌ 镜像不存在: ${FROM_IMAGE}"; exit 1; }
+  else
+    docker ps --filter "name=${CONTAINER}" --format '{{.Names}}' | grep -q "${CONTAINER}" \
+      || { echo "❌ 容器 ${CONTAINER} 没在跑 (docker ps)"; exit 1; }
+  fi
 fi
 
 mkdir -p "${OUT_DIR}"
 
-# ---- 1) 版本号 (git describe → fallback to date) ----
+# ---- 1) 版本号 (镜像 tag → git describe → 时间戳) ----
+if [[ -z "$VERSION" && -n "$FROM_IMAGE" && "$FROM_IMAGE" == *:* ]]; then
+  TAG="${FROM_IMAGE##*:}"
+  [[ "$TAG" != "latest" ]] && VERSION="$TAG"
+fi
 if [[ -z "$VERSION" ]]; then
   VERSION=$(git -C "$(dirname "$0")/.." describe --tags --always --dirty 2>/dev/null || true)
   VERSION="${VERSION:-$(date +%Y%m%d%H%M%S)}"
@@ -76,20 +97,29 @@ OCI_IMAGE="roto-cart:${VERSION}"
 REVISION=$(git -C "$(dirname "$0")/.." rev-parse HEAD 2>/dev/null || echo "local-build")
 CREATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
-# ---- 3) docker commit 运行中容器 → 带 OCI labels ----
+# ---- 3) 取镜像：--from-image 直接用它，否则 commit 运行中容器 ----
 if [[ "$SIGN_ONLY" -eq 0 ]]; then
-  echo "🍳 docker commit ${CONTAINER} → ${OCI_IMAGE} (带 OCI labels)"
-  docker commit \
-    --change "LABEL org.opencontainers.image.revision=${REVISION}" \
-    --change "LABEL org.opencontainers.image.version=${VERSION}" \
-    --change "LABEL org.opencontainers.image.created=${CREATED_AT}" \
-    --change "LABEL org.opencontainers.image.source=https://git.example.com/roto/roto-cart" \
-    --change "LABEL org.opencontainers.image.title=roto-cart" \
-    --change 'LABEL org.opencontainers.image.description="roto-cart mobile base runtime"' \
-    "${CONTAINER}" "${OCI_IMAGE}"
-  ok_image="✅ commit 完成: ${OCI_IMAGE}"
+  if [[ -n "$FROM_IMAGE" ]]; then
+    OCI_IMAGE="${FROM_IMAGE}"
+    SOURCE_DESC="image:${FROM_IMAGE}"
+    echo "📦 直接打包镜像: ${OCI_IMAGE}（跳过 docker commit）"
+  else
+    echo "🍳 docker commit ${CONTAINER} → ${OCI_IMAGE} (带 OCI labels)"
+    docker commit \
+      --change "LABEL org.opencontainers.image.revision=${REVISION}" \
+      --change "LABEL org.opencontainers.image.version=${VERSION}" \
+      --change "LABEL org.opencontainers.image.created=${CREATED_AT}" \
+      --change "LABEL org.opencontainers.image.source=https://git.example.com/roto/roto-cart" \
+      --change "LABEL org.opencontainers.image.title=roto-cart" \
+      --change 'LABEL org.opencontainers.image.description="roto-cart mobile base runtime"' \
+      "${CONTAINER}" "${OCI_IMAGE}"
+    SOURCE_DESC="container:${CONTAINER}"
+    echo "✅ commit 完成: ${OCI_IMAGE}"
+  fi
 else
-  echo "⏭  SIGN_ONLY 跳过 docker commit"
+  SOURCE_DESC="${FROM_IMAGE:+image:${FROM_IMAGE}}"
+  SOURCE_DESC="${SOURCE_DESC:-container:${CONTAINER}}"
+  echo "⏭  SIGN_ONLY 跳过取镜像"
 fi
 
 # ---- 4) docker save → tarball ----
@@ -148,6 +178,7 @@ cat > "${MANIFEST}" <<JSONEOF
   "version": "${VERSION}",
   "revision": "${REVISION}",
   "created_at": "${CREATED_AT}",
+  "packaged_from": "${SOURCE_DESC}",
   "tarball": {
     "path": "${TARBALL}",
     "sha256": "${SHA256}",
@@ -177,6 +208,7 @@ cat <<EOF
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   容器:      ${CONTAINER}
+  打包来源:  ${SOURCE_DESC}
   版本:      ${VERSION}
   revision:  ${REVISION}
   OCI 镜像:  ${OCI_IMAGE}

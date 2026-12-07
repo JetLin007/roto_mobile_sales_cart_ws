@@ -12,6 +12,7 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <mutex>
 
 using json = nlohmann::json;
 
@@ -108,9 +109,8 @@ public:
     // 统一的 connect + subscribe 函数（带 retry + atomic guard）
     // - 首次 connect 失败时 retry（connection_lost 不会触发，因为根本没连上）
     // - connection_lost 触发的 reconnect 也 retry
-    // - atomic<bool> 防止 connection_lost 和首次启动同时 spawn 两个线程并发 connect
-    std::atomic<bool> connecting_{false};
-    auto connect_and_subscribe = [this, subscribe_ota, opts, uri, &connecting_]() {
+    // - 成员 connecting_ 防止 connection_lost 和首次启动同时 spawn 两个线程并发 connect
+    auto connect_and_subscribe = [this, subscribe_ota, opts, uri]() {
       bool expected = false;
       if (!connecting_.compare_exchange_strong(expected, true)) return;
       int attempt = 0;
@@ -120,7 +120,9 @@ public:
           mqtt_client_->connect(opts)->wait_for(std::chrono::seconds(10));
           RCLCPP_INFO(this->get_logger(),
                       "Connected to cloud MQTT %s (attempt #%d)", uri.c_str(), attempt);
+          publish_error_logged_.store(false);
           subscribe_ota();
+          resend_last_status();
           connecting_.store(false);
           return;
         } catch (const std::exception & e) {
@@ -203,7 +205,16 @@ private:
 
   // OtaStatus -> ota/status JSON
   void ota_status_callback(const robot_msgs::msg::OtaStatus::SharedPtr msg) {
-    publish_mqtt(ota_status_topic_, service_cloud_comm::core::encode_ota_status(*msg));
+    auto payload = service_cloud_comm::core::encode_ota_status(*msg);
+    {
+      // 缓存最后一条 OTA 状态：安装完成时宿主 agent 会重启容器，
+      // 终态（progress=100 result=1）常常正好落在断连窗口里被丢掉。
+      // 重连成功后补发一次，PC 端才能看到 SUCCESS。
+      std::lock_guard<std::mutex> lk(status_mutex_);
+      last_status_ = payload;
+      has_last_status_ = true;
+    }
+    publish_mqtt(ota_status_topic_, payload);
   }
 
   void bms_callback(const robot_msgs::msg::BatteryStatus::SharedPtr msg) { latest_bms_ = *msg; }
@@ -279,12 +290,39 @@ private:
       msg->set_qos(0);   // QoS=0 最兼容 Windows Python broker (避免 PUBACK + route 时序 bug)
       mqtt_client_->publish(msg);
     } catch (const std::exception & e) {
-      RCLCPP_ERROR(this->get_logger(), "MQTT publish failed: %s", e.what());
+      // 断连期间 ota_app 会持续上报状态，每条都打日志会刷出上万行。
+      // 每次断连只打第一条，重连成功后复位。
+      if (!publish_error_logged_.exchange(true)) {
+        RCLCPP_ERROR(this->get_logger(),
+                     "MQTT publish failed: %s（断连期间的后续同类错误不再重复打印）", e.what());
+      }
     }
+  }
+
+  // 重连后补发最后一条 OTA 状态：安装完成时的终态常常落在断连窗口里被丢掉
+  void resend_last_status() {
+    json payload;
+    {
+      std::lock_guard<std::mutex> lk(status_mutex_);
+      if (!has_last_status_) return;
+      payload = last_status_;
+    }
+    RCLCPP_INFO(this->get_logger(), "resend last OTA status after reconnect");
+    publish_mqtt(ota_status_topic_, payload);
   }
 
   std::shared_ptr<mqtt::async_client> mqtt_client_;
   std::unique_ptr<MqttCallbackHandler> callback_handler_;
+  // connect 互斥标志：必须是成员变量。曾被写成构造函数内的局部 std::atomic，
+  // 被 detached 线程的 lambda 以引用捕获，构造函数返回后栈帧销毁，
+  // 后台线程写它 == 写已释放栈内存 → subscribe 完成后约 100ms SIGSEGV。
+  std::atomic<bool> connecting_{false};
+  // 缓存的最后一条 OTA 状态，用于重连后补发
+  std::mutex status_mutex_;
+  json last_status_;
+  bool has_last_status_{false};
+  // 断连期间 publish 失败日志只打一次
+  std::atomic<bool> publish_error_logged_{false};
   std::string device_id_;
   std::string ota_app_topic_;
   std::string ota_chassis_topic_;

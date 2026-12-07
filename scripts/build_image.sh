@@ -105,6 +105,7 @@ echo "  提交     : $GIT_REV（$GIT_DESC，未提交 $DIRTY 项）"
 echo
 
 BUILDX_ARGS=(buildx build
+  --progress=plain
   --platform "$PLATFORM"
   -t "$FULL_TAG"
   --label "org.opencontainers.image.revision=$GIT_REV"

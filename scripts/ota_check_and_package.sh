@@ -11,6 +11,14 @@ cd /opt/roto_ws/data/ota/cache && python3 -m http.server 18080 &
 # 4. 用 mosquitto_pub 发 MQTT 指令（把上面拿到的 JSON 粘进去）
 #    或者用 test_ota_full_loop.py 里的 bridge decode 路径
 
+# 直接从构建产物打包（推荐）——版本号自动取镜像 tag
+bash scripts/ota_package.sh --from-image roto-cart:1.0.4
+
+# 也可显式指定版本
+bash scripts/ota_package.sh --from-image roto-cart:1.0.4 --version 1.0.4
+
+# 原流程（commit 运行中容器）保持不变
+bash scripts/ota_package.sh --version 1.0.1
 
 # 以后 OTA 只需要这三步，不需要手动进容器:
 #
@@ -66,3 +74,14 @@ echo ''
 echo '=== Bridge topic ==='
 ros2 topic list | grep ota
 "
+
+# 1. 容器现在跑的是哪个镜像（最准）
+docker ps --filter name=roto-builder --format '{{.Image}}  {{.Status}}'
+
+# 2. 镜像所有 tag（能看出 current / previous / 版本号指向关系）
+docker images roto-cart --format '{{.Tag}}  {{.ID}}' | sort -k2
+
+# 3. 上一轮 OTA 最终装的是什么（来自 result.json）
+cat /opt/roto_ws/data/ota/result.json | python3 -m json.tool
+
+watch -n 5 'ls -lh /opt/roto_ws/data/ota/cache/*.part 2>/dev/null; echo; cat /opt/roto_ws/data/ota/result.json 2>/dev/null'

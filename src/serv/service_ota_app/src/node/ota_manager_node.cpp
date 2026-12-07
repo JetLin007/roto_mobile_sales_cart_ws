@@ -88,6 +88,20 @@ private:
 
   // OtaProgress -> OtaStatus（node 层负责填充 ProtocolHeader）
   void publish_status(const OtaProgress & p) {
+    // 去重：OtaCore 每读一个下载分片就回调一次，而 progress 只在跨 1% 时才变化。
+    // 不去重会把同一条状态刷几十遍（PC 端日志爆炸、MQTT 带宽浪费）。
+    const int st = static_cast<int>(p.stage);
+    const int pr = static_cast<int>(p.progress);
+    const int rs = static_cast<int>(p.result);
+    if (p.ota_task_id == last_task_id_ && st == last_stage_ &&
+        pr == last_progress_ && rs == last_result_) {
+      return;
+    }
+    last_task_id_ = p.ota_task_id;
+    last_stage_ = st;
+    last_progress_ = pr;
+    last_result_ = rs;
+
     auto msg = robot_msgs::msg::OtaStatus();
     msg.header.msg_id          = make_msg_id();
     msg.header.timestamp_ms    = now_ms();
@@ -145,6 +159,11 @@ private:
   std::unique_ptr<std::thread> worker_;
   std::atomic<bool> running_{false};
   std::string cart_id_;
+  // publish_status 去重用的上一次已发布状态
+  std::string last_task_id_;
+  int last_stage_{-1};
+  int last_progress_{-1};
+  int last_result_{-1};
   rclcpp::Publisher<robot_msgs::msg::OtaStatus>::SharedPtr pub_status_;
   rclcpp::Subscription<robot_msgs::msg::OtaCommand>::SharedPtr sub_cmd_;
   rclcpp::TimerBase::SharedPtr last_result_timer_;

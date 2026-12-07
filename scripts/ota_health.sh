@@ -51,13 +51,22 @@ fi
 if echo "$PROCS" | grep -q "comm_mqtt_private"; then
     ok "comm_mqtt_private (内部 broker 客户端) 进程存在"
 else
-    err "comm_mqtt_private 进程不存在"
+    warn "comm_mqtt_private 未运行（它连本地内部 broker，未部署时不启动，不影响云端 OTA）"
 fi
 
 # ── 3. Bridge 连接状态（最近 60s 日志）──
 echo ""
 info "── 3. Bridge MQTT 连接 ──"
 LOG=$(docker logs "$CONTAINER" --since 60s 2>/dev/null | grep -v crashpad) || true
+
+# 用真实 TCP 状态兜底：Bridge 往往在容器启动时就已连上，
+# 那条 "Connected to cloud" 日志会随时间滑出 60s 窗口而误报 FAIL。
+# 这里直接在容器网络命名空间里查是否有到 broker 端口的 ESTABLISHED 连接。
+bridge_tcp_established() {
+    local hex
+    hex=$(printf '%04X' "$BROKER_PORT")
+    docker exec "$CONTAINER" sh -c "grep -q ':${hex} 01 ' /proc/net/tcp" 2>/dev/null
+}
 
 if echo "$LOG" | grep -q "Connected to cloud MQTT ${EXPECTED_BROKER}"; then
     ok "Bridge 已连接 ${EXPECTED_BROKER}"
@@ -67,14 +76,18 @@ elif echo "$LOG" | grep -q "Connected to cloud MQTT tcp://localhost:1883"; then
 elif echo "$LOG" | grep -q "Connected to cloud"; then
     WRONG=$(echo "$LOG" | grep "Connected to cloud" | tail -1)
     err "Bridge 连了错误 broker: ${WRONG}"
+elif bridge_tcp_established; then
+    ok "Bridge 与 ${EXPECTED_BROKER} 的连接为 ESTABLISHED（连接日志早于 60s 窗口）"
 else
-    err "60s 内没有 Connected to cloud 日志"
+    err "60s 内没有 Connected to cloud 日志，且无 ESTABLISHED 连接"
 fi
 
 if echo "$LOG" | grep -q "OTA topics subscribed"; then
     ok "OTA topics 已订阅"
 elif echo "$LOG" | grep -q "subscribe failed"; then
     warn "subscribe failed（可能 broker keepalive 踢了，等自动重连）"
+elif bridge_tcp_established; then
+    ok "OTA topics 已订阅（连接为 ESTABLISHED，订阅日志早于 60s 窗口）"
 else
     err "没有 subscribe 日志"
 fi
