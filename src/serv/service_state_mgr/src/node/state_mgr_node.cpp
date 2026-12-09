@@ -25,6 +25,8 @@
 #include "robot_msgs/msg/chassis_status.hpp"
 #include "robot_msgs/msg/geo_location.hpp"
 #include "robot_msgs/msg/local_ui_status.hpp"
+#include "robot_msgs/msg/remote_session.hpp"
+#include "robot_msgs/msg/cmd_vel.hpp"
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 
@@ -43,6 +45,8 @@ using robot_msgs::msg::ChassisMode;
 using robot_msgs::msg::ChassisStatus;
 using robot_msgs::msg::GeoLocation;
 using robot_msgs::msg::LocalUiStatus;
+using robot_msgs::msg::RemoteSession;
+using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::StateGet;
 using robot_msgs::srv::StateSet;
 namespace core = service_state_mgr::core;
@@ -71,6 +75,8 @@ class StateMgrNode : public rclcpp::Node {
     pub_cloud_state_ = this->create_publisher<CartState>("/cloud/state", 10);
     // /local/cart/status：面向 APK 的精简状态 → service_local_comm 转 MQTT local/cart/status
     pub_local_status_ = this->create_publisher<LocalUiStatus>("/local/cart/status", 10);
+    // /cmd_vel：远控会话结束/拒绝时下发停车（安全兜底；与 remote_handle 共用底盘入口）
+    pub_cmd_stop_ = this->create_publisher<CmdVel>("/cmd_vel", 10);
 
     // ---- 订阅者（驱动心跳 + 遥测快照）----
     // 三个底盘 topic 都映射到同一个关键驱动 "chassis"，任一帧到达即刷新心跳
@@ -94,6 +100,10 @@ class StateMgrNode : public rclcpp::Node {
     sub_alarm_ = this->create_subscription<AlarmEvent>(
         "/alarm/event", 10,
         std::bind(&StateMgrNode::alarm_callback, this, std::placeholders::_1));
+    // 云端远控会话生命周期 → 驱动 IDLE↔REMOTE_DRIVE 转移（架构 §6.9 / §9.2）
+    sub_remote_session_ = this->create_subscription<RemoteSession>(
+        "/cloud/remote/session", 10,
+        std::bind(&StateMgrNode::remote_session_callback, this, std::placeholders::_1));
 
     // ---- 服务 ----
     srv_get_ = this->create_service<StateGet>(
@@ -170,6 +180,41 @@ class StateMgrNode : public rclcpp::Node {
       RCLCPP_WARN(this->get_logger(), "critical alarm -> FAULT: %s", r.message.c_str());
       publish_snapshot();  // 立即推送新状态，不等到周期
     }
+  }
+
+  // 远控会话生命周期：ENTERED → REMOTE_DRIVE；EXITED/EXPIRED/REJECTED → IDLE + 停车
+  // 状态机已显式允许 IDLE↔REMOTE_DRIVE（state_machine.cpp L78/L83）；其余态（如 MAKING）
+  // 进入 REMOTE_DRIVE 会被互斥裁决拒绝，reason 透传给云端审计。
+  void remote_session_callback(const RemoteSession::SharedPtr msg) {
+    const std::string reason =
+        "remote_session sid=" + msg->control_session_id +
+        " op=" + msg->operator_id + " reason=" + msg->reason;
+    if (msg->state == RemoteSession::STATE_ENTERED) {
+      auto r = core_.request_transition(CartState::STATE_REMOTE_DRIVE,
+                                        "cloud_remote", reason);
+      RCLCPP_INFO(this->get_logger(), "remote ENTERED -> REMOTE_DRIVE %s: %s",
+                  r.accepted ? "OK" : "REJECTED", r.message.c_str());
+      if (r.accepted) publish_snapshot();
+    } else {
+      // EXITED / EXPIRED / REJECTED：回到 IDLE 并强制停车（安全兜底）
+      auto r = core_.request_transition(CartState::STATE_IDLE, "cloud_remote", reason);
+      publish_remote_stop();
+      RCLCPP_INFO(this->get_logger(), "remote state=%u -> IDLE %s: %s",
+                  msg->state, r.accepted ? "OK" : "REJECTED", r.message.c_str());
+      if (r.accepted) publish_snapshot();
+    }
+  }
+
+  // 下发全零 /cmd_vel：断连/拒绝时立即停车，避免最后一帧指令持续执行
+  void publish_remote_stop() {
+    CmdVel c;
+    c.header.timestamp_ms = now_ms();
+    c.header.protocol_version = "1.3";
+    c.linear_x = 0.0f;
+    c.angular_z = 0.0f;
+    c.enable = false;
+    c.source = robot_msgs::msg::CmdVel::SRC_CLOUD;
+    pub_cmd_stop_->publish(c);
   }
 
   // -------------------------------------------------------------------------
@@ -302,6 +347,8 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<BatteryStatus>::SharedPtr sub_bms_;
   rclcpp::Subscription<GeoLocation>::SharedPtr sub_gps_;
   rclcpp::Subscription<AlarmEvent>::SharedPtr sub_alarm_;
+  rclcpp::Subscription<RemoteSession>::SharedPtr sub_remote_session_;
+  rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_stop_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
