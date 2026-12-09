@@ -18,6 +18,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "app_order_task/core/action_executor.hpp"
 #include "app_order_task/core/order_book.hpp"
+#include "app_order_task/core/sqlite_store.hpp"
 
 #include "robot_msgs/msg/cancel_result.hpp"
 #include "robot_msgs/msg/cart_state.hpp"
@@ -92,6 +93,27 @@ class OrderTaskNode : public rclcpp::Node {
     exec_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(tick_ms),
         std::bind(&OrderTaskNode::executor_tick, this));
+
+    // ---- SQLite 持久化（架构 §9.1：崩溃恢复 + cmd/query 对账）----
+    // 路径可由 ROS 参数覆盖；默认 /var/lib/roto 需在运行镜像里保证可写。
+    const std::string db_path =
+        this->declare_parameter<std::string>("sqlite_db_path", "/var/lib/roto/book.db");
+    if (sqlite_store_.open(db_path)) {
+      book_.attach_store(&sqlite_store_);
+      if (book_.restore_from_store()) {
+        RCLCPP_INFO(this->get_logger(),
+                    "账本已从 SQLite 恢复（task_count=%zu, db=%s）",
+                    book_.size(), db_path.c_str());
+      } else {
+        RCLCPP_WARN(this->get_logger(),
+                    "账本恢复失败（空库或无快照），以空内存账本启动: %s",
+                    db_path.c_str());
+      }
+    } else {
+      RCLCPP_ERROR(this->get_logger(),
+                   "SQLite 打开失败，降级为纯内存账本（崩溃后丢失对账）: %s",
+                   db_path.c_str());
+    }
 
     RCLCPP_INFO(this->get_logger(), "order_task started: cart_id=%s", cart_id_.c_str());
   }
@@ -352,6 +374,7 @@ class OrderTaskNode : public rclcpp::Node {
 
   // ---- 成员 ----
   core::OrderBook book_;                              // 纯逻辑账本（内部已加锁）
+  core::SqliteStore sqlite_store_;                    // 可选持久化（open 失败则降级）
   std::shared_ptr<core::IActionExecutor> executor_;   // 当前注入模拟执行器
   std::string cart_id_;
   std::atomic<uint64_t> seq_{0};

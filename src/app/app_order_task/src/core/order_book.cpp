@@ -5,6 +5,7 @@
 // core 层不依赖 ROS 运行时，可脱离框架独立单测。
 // =============================================================================
 #include "app_order_task/core/order_book.hpp"
+#include "app_order_task/core/sqlite_store.hpp"  // 持久化（store_ 非空时生效）
 
 #include <algorithm>
 
@@ -86,6 +87,25 @@ robot_msgs::msg::TaskAction OrderBook::to_initial_action(const robot_msgs::msg::
 }
 
 // =============================================================================
+// 启动恢复：从 SQLite 加载任务快照 + 墓碑集合到内存账本（架构 §9.1）
+// -----------------------------------------------------------------------------
+// 仅在启动阶段（无并发）调用一次。store 不可用或加载失败 → 返回 false，
+// 账本保持空内存态，不阻塞节点启动（降级，经验：持久化失败不致命）。
+// =============================================================================
+bool OrderBook::restore_from_store() {
+  if (!store_) return false;
+  std::vector<TaskRecord> loaded;
+  std::unordered_set<std::string> tombs;
+  if (!store_->load_all_tasks(loaded, tombs)) return false;
+  std::lock_guard<std::mutex> lk(mtx_);
+  for (auto & r : loaded) {
+    tasks_[r.task_id] = std::move(r);
+  }
+  tombstones_ = std::move(tombs);
+  return true;
+}
+
+// =============================================================================
 // 订单受理
 // =============================================================================
 OrderBook::AcceptResult OrderBook::record_order(
@@ -104,6 +124,7 @@ OrderBook::AcceptResult OrderBook::record_order(
     rec.tombstoned = true;
     rec.event_version = 1;
     tasks_[cmd.task_id] = std::move(rec);
+    if (store_) store_->upsert_task(tasks_[cmd.task_id]);  // 落盘：崩溃后 query 仍可查
     return r;
   }
 
@@ -138,6 +159,7 @@ OrderBook::AcceptResult OrderBook::record_order(
 
   const bool expired = cmd.expire_at_ms > 0 && now_ms > cmd.expire_at_ms;
   tasks_[cmd.task_id] = std::move(rec);
+  if (store_) store_->upsert_task(tasks_[cmd.task_id]);  // 落盘：崩溃恢复后可对账
   r.outcome = expired ? AcceptOutcome::EXPIRED : AcceptOutcome::ACCEPTED;
   r.event_version = 1;
   if (expired) r.error_code = err::EXPIRED;
@@ -192,6 +214,7 @@ bool OrderBook::apply_cancel(const robot_msgs::msg::OrderCancel & cmd,
   // 任务不存在 → 记墓碑（取消先于订单到达），后续迟到订单被拒绝
   if (it == tasks_.end()) {
     tombstones_.insert(cmd.task_id);
+    if (store_) store_->add_tombstone(cmd.task_id);  // 落盘：崩溃后迟到订单仍被拦截
     CR cr;
     cr.action_id = "";  // 整任务级 → codec 输出 null
     cr.result = CR::RESULT_TOMBSTONED;
@@ -255,7 +278,10 @@ bool OrderBook::apply_cancel(const robot_msgs::msg::OrderCancel & cmd,
     results.push_back(cr);
   }
 
-  if (changed) ++rec.event_version;
+  if (changed) {
+    ++rec.event_version;
+    if (store_) store_->upsert_task(rec);  // 落盘：取消后快照变化需持久化
+  }
   return true;
 }
 
@@ -306,7 +332,10 @@ OrderBook::ApplyResult OrderBook::apply_result(
 
   const bool changed = (!was_final) || (prev_status != a.status) ||
                        (a.success_qty != res.success_qty) || (a.failed_qty != res.failed_qty);
-  if (changed) ++rec.event_version;
+  if (changed) {
+    ++rec.event_version;
+    if (store_) store_->upsert_task(rec);  // 落盘：外设结果回流后快照变化
+  }
 
   r.changed = changed;
   r.event_version = rec.event_version;

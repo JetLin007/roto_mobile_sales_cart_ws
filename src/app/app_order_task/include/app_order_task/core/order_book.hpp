@@ -19,6 +19,8 @@
 namespace app_order_task {
 namespace core {
 
+class ISqliteStore;  // 前向声明：持久化实现见 sqlite_store.hpp，避免循环 include
+
 // =============================================================================
 // TaskRecord：单个任务在本地账本里的全量快照
 // -----------------------------------------------------------------------------
@@ -66,7 +68,19 @@ class OrderBook {
     std::string error_code;      // TOMBSTONED/EXPIRED 时的错误码（ErrorCode.msg）
   };
 
-  OrderBook() = default;
+  // 构造：store 可为 nullptr（纯内存模式，保持现有单测行为不变）。
+  // 传入 store 后，每次账本写操作会同步落盘；启动时调 restore_from_store()
+  // 从 SQLite 恢复快照与墓碑（架构 §9.1 / §6.7 崩溃恢复对账）。
+  explicit OrderBook(ISqliteStore * store = nullptr) : store_(store) {}
+
+  // 启动时注入持久化实现（仅在多线程访问账本之前调用一次）。
+  // 配合 restore_from_store() 完成崩溃恢复；store 生命周期须长于本账本。
+  void attach_store(ISqliteStore * s) { store_ = s; }
+
+  // 启动恢复：从 SQLite 加载全部任务快照 + 墓碑集合到内存账本。
+  // store 为 nullptr 或加载失败时静默返回 false（降级为内存账本）。
+  // 注意：调用方需在多线程访问账本之前调用（此时尚无并发）。
+  bool restore_from_store();
 
   // ---- 订单受理（cmd/order）----
   // cmd.header.msg_id 是云端原请求 id；now_ms 由 node 注入（UTC ms）。
@@ -120,6 +134,7 @@ class OrderBook {
   mutable std::mutex mtx_;
   std::unordered_map<std::string, TaskRecord> tasks_;
   std::unordered_set<std::string> tombstones_;  // cancel 先于 order 的 task_id 集合
+  ISqliteStore * store_{nullptr};               // 可选持久化；nullptr = 纯内存
 };
 
 }  // namespace core

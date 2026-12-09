@@ -10,6 +10,9 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>robot_msgs</depend>
+  <!-- SQLite 持久化（架构 §9.1）：构建需 dev 头，运行需共享库 -->
+  <build_depend>libsqlite3-dev</build_depend>
+  <exec_depend>libsqlite3-0</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
 
