@@ -85,6 +85,23 @@ class StateMachine {
   // 配置自检/心跳的关键驱动集合（默认 chassis + bms；gps 可选）
   void set_critical_drivers(const std::vector<std::string> & ids);
 
+  // ---- 远控运动仲裁（协议 2.2.4 cmd/motion / 架构 §6.9）----
+  // ENTER_REMOTE 成功进入 REMOTE_DRIVE 后登记活动会话；EXIT_REMOTE 或
+  // 状态离开 REMOTE_DRIVE 时清除。纯逻辑，时间由 node 注入。
+  void remote_enter(const std::string & session_id, int64_t now_ms);
+  void remote_exit();
+  std::string active_session_id() const;
+  // 校验一帧 cmd/motion 是否放行，全部满足才返回 true 并刷新 last_seq_/last_motion_ms_：
+  //   1) 当前状态必须是 REMOTE_DRIVE（状态外一律丢弃，互斥兜底）
+  //   2) session_id 必须等于活动会话（非授权会话的帧丢弃）
+  //   3) seq 必须严格大于上一帧（会话内单调递增，乱序/回退丢弃）
+  //   4) now_ms < expire_at_ms（过期帧丢弃）
+  bool admit_motion(const std::string & session_id, uint32_t seq,
+                    int64_t expire_at_ms, int64_t now_ms);
+  // 运动帧是否过期：处于 REMOTE_DRIVE 且距最后有效帧超过 timeout_ms，
+  // 供 node 看门狗触发 500ms 强制停车（协议 2.2.4 注释要求）。
+  bool motion_stale(int64_t now_ms, int64_t timeout_ms) const;
+
  private:
   // 通用降级规则：任意非 FAULT / 非 OFFLINE 态都允许进入 FAULT
   // （设备异常、心跳丢失、自检失败都走这条）
@@ -103,6 +120,11 @@ class StateMachine {
   std::vector<std::string> critical_drivers_{DRV_CHASSIS, DRV_BMS};
   std::unordered_set<std::string> ready_drivers_;      // 已收到过至少一帧数据
   std::unordered_map<std::string, int64_t> last_hb_;   // 各驱动最后心跳时间（UTC ms）
+
+  // 远控会话与运动仲裁状态（协议 2.2.4）
+  std::string active_session_id_;    // ENTER_REMOTE 登记的活动会话；空=无活动远控
+  uint32_t last_motion_seq_{0};      // 会话内最后一帧有效 seq（严格递增校验基线）
+  int64_t last_motion_ms_{0};        // 最后一帧有效运动帧到达时间（UTC ms）
 };
 
 }  // namespace core

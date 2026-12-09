@@ -249,3 +249,79 @@ TEST(StateMachine, PanicToFaultFromAnyState) {
   // FAULT → FAULT 同态也算放行
   EXPECT_TRUE(sm.request_transition(C::STATE_FAULT, "app", "").accepted);
 }
+
+// ---------------------------------------------------------------------------
+// 远控会话与运动仲裁（协议 2.2.4 cmd/motion / 架构 §6.9）
+// ---------------------------------------------------------------------------
+namespace {
+// 推到 REMOTE_DRIVE 并登记活动会话
+void go_remote(SM & sm, const std::string & sid = "SESS-1", int64_t now = 1000) {
+  go_idle(sm, now);
+  ASSERT_TRUE(sm.request_transition(C::STATE_REMOTE_DRIVE, "cloud", "enter").accepted);
+  sm.remote_enter(sid, now);
+}
+}  // namespace
+
+TEST(MotionArbiter, RejectsOutsideRemoteDrive) {
+  SM sm;
+  go_idle(sm);
+  EXPECT_EQ(sm.current_state(), C::STATE_IDLE);
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 1, 999999, 1000));  // 状态外丢弃
+}
+
+TEST(MotionArbiter, RejectsSessionMismatch) {
+  SM sm;
+  go_remote(sm, "SESS-A");
+  EXPECT_FALSE(sm.admit_motion("SESS-B", 1, 999999, 1000));  // 非授权会话
+  EXPECT_FALSE(sm.admit_motion("", 1, 999999, 1000));       // 空会话
+}
+
+TEST(MotionArbiter, SeqMustBeStrictlyIncreasing) {
+  SM sm;
+  go_remote(sm, "SESS-1", 1000);
+  EXPECT_TRUE(sm.admit_motion("SESS-1", 1, 999999, 1000));
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 1, 999999, 1001));  // 重复 seq 丢弃
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 0, 999999, 1002));  // 回退丢弃
+  EXPECT_TRUE(sm.admit_motion("SESS-1", 5, 999999, 1003));   // 跳号递增仍放行
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 4, 999999, 1004));  // 乱序丢弃
+}
+
+TEST(MotionArbiter, RejectsExpiredFrame) {
+  SM sm;
+  go_remote(sm, "SESS-1", 1000);
+  // 协议：未过期要求 now < expire_at
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 1, 1000, 1000));  // now == expire → 过期
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 2, 999, 1000));   // now > expire → 过期
+  EXPECT_TRUE(sm.admit_motion("SESS-1", 3, 1001, 1000));   // expire > now → 放行
+}
+
+TEST(MotionArbiter, StaleTriggersWatchdogStop) {
+  SM sm;
+  go_remote(sm, "SESS-1", 1000);
+  EXPECT_TRUE(sm.motion_stale(1000 + 500 + 1, 500));   // 进入后无帧 → 超过阈值判过期
+  ASSERT_TRUE(sm.admit_motion("SESS-1", 1, 999999, 1500));
+  EXPECT_FALSE(sm.motion_stale(1500, 500));             // 刚收到 → 未过期
+  EXPECT_FALSE(sm.motion_stale(1500 + 500, 500));       // == 阈值不算过期
+  EXPECT_TRUE(sm.motion_stale(1500 + 500 + 1, 500));    // 超过 → 过期，触发停车
+}
+
+TEST(MotionArbiter, ExitClearsSessionAndBlocksMotion) {
+  SM sm;
+  go_remote(sm, "SESS-1");
+  ASSERT_TRUE(sm.admit_motion("SESS-1", 1, 999999, 1000));
+  sm.remote_exit();
+  EXPECT_TRUE(sm.active_session_id().empty());
+  EXPECT_FALSE(sm.admit_motion("SESS-1", 2, 999999, 1001));  // 会话已清，后续帧丢弃
+}
+
+TEST(MotionArbiter, NewSessionResetsSeqBaseline) {
+  SM sm;
+  go_remote(sm, "SESS-A", 1000);
+  ASSERT_TRUE(sm.admit_motion("SESS-A", 10, 999999, 1000));  // 上一会话 seq=10
+  sm.remote_exit();
+  ASSERT_TRUE(sm.request_transition(C::STATE_IDLE, "cloud", "exit").accepted);
+  // 新会话：seq 基线重置为 0，首帧 seq=1 不受上一会话影响
+  ASSERT_TRUE(sm.request_transition(C::STATE_REMOTE_DRIVE, "cloud", "enter2").accepted);
+  sm.remote_enter("SESS-B", 2000);
+  EXPECT_TRUE(sm.admit_motion("SESS-B", 1, 999999, 2000));
+}

@@ -25,7 +25,8 @@
 #include "robot_msgs/msg/chassis_status.hpp"
 #include "robot_msgs/msg/geo_location.hpp"
 #include "robot_msgs/msg/local_ui_status.hpp"
-#include "robot_msgs/msg/remote_session.hpp"
+#include "robot_msgs/msg/device_command.hpp"
+#include "robot_msgs/msg/motion_command.hpp"
 #include "robot_msgs/msg/cmd_vel.hpp"
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
@@ -45,7 +46,8 @@ using robot_msgs::msg::ChassisMode;
 using robot_msgs::msg::ChassisStatus;
 using robot_msgs::msg::GeoLocation;
 using robot_msgs::msg::LocalUiStatus;
-using robot_msgs::msg::RemoteSession;
+using robot_msgs::msg::DeviceCommand;
+using robot_msgs::msg::MotionCommand;
 using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::StateGet;
 using robot_msgs::srv::StateSet;
@@ -62,12 +64,14 @@ class StateMgrNode : public rclcpp::Node {
     this->declare_parameter("react_to_critical_alarm", true); // 收到 CRITICAL 告警是否自动降级 FAULT
     this->declare_parameter("critical_drivers",
                             std::vector<std::string>{"chassis", "bms"});
+    this->declare_parameter("motion_watchdog_ms", 500); // 远控无有效帧超此时长 → 强制停车（协议 2.2.4）
 
     cart_id_ = this->get_parameter("cart_id").as_string();
     double hz = this->get_parameter("state_publish_hz").as_double();
     heartbeat_timeout_ms_ = static_cast<int64_t>(this->get_parameter("heartbeat_timeout_ms").as_int());
     self_check_timeout_ms_ = static_cast<int64_t>(this->get_parameter("self_check_timeout_ms").as_int());
     react_to_critical_alarm_ = this->get_parameter("react_to_critical_alarm").as_bool();
+    motion_watchdog_ms_ = static_cast<int64_t>(this->get_parameter("motion_watchdog_ms").as_int());
     core_.set_critical_drivers(this->get_parameter("critical_drivers").as_string_array());
 
     // ---- 发布者 ----
@@ -75,8 +79,8 @@ class StateMgrNode : public rclcpp::Node {
     pub_cloud_state_ = this->create_publisher<CartState>("/cloud/state", 10);
     // /local/cart/status：面向 APK 的精简状态 → service_local_comm 转 MQTT local/cart/status
     pub_local_status_ = this->create_publisher<LocalUiStatus>("/local/cart/status", 10);
-    // /cmd_vel：远控会话结束/拒绝时下发停车（安全兜底；与 remote_handle 共用底盘入口）
-    pub_cmd_stop_ = this->create_publisher<CmdVel>("/cmd_vel", 10);
+    // /cmd_vel：远控运动仲裁输出 + 会话结束/看门狗强制停车（安全兜底；唯一云端运动出口）
+    pub_cmd_vel_ = this->create_publisher<CmdVel>("/cmd_vel", 10);
 
     // ---- 订阅者（驱动心跳 + 遥测快照）----
     // 三个底盘 topic 都映射到同一个关键驱动 "chassis"，任一帧到达即刷新心跳
@@ -100,10 +104,15 @@ class StateMgrNode : public rclcpp::Node {
     sub_alarm_ = this->create_subscription<AlarmEvent>(
         "/alarm/event", 10,
         std::bind(&StateMgrNode::alarm_callback, this, std::placeholders::_1));
-    // 云端远控会话生命周期 → 驱动 IDLE↔REMOTE_DRIVE 转移（架构 §6.9 / §9.2）
-    sub_remote_session_ = this->create_subscription<RemoteSession>(
-        "/cloud/remote/session", 10,
-        std::bind(&StateMgrNode::remote_session_callback, this, std::placeholders::_1));
+    // 远控会话开关（协议 2.2.5 cmd/device ENTER_REMOTE/EXIT_REMOTE）
+    // → 驱动 IDLE↔REMOTE_DRIVE（架构 §6.9）；非 IDLE 进入会被互斥裁决拒绝
+    sub_device_cmd_ = this->create_subscription<DeviceCommand>(
+        "/device/command", 10,
+        std::bind(&StateMgrNode::device_command_callback, this, std::placeholders::_1));
+    // 远控运动指令（协议 2.2.4 cmd/motion）→ 仲裁后转发 /cmd_vel
+    sub_motion_ = this->create_subscription<MotionCommand>(
+        "/motion/command", 10,
+        std::bind(&StateMgrNode::motion_callback, this, std::placeholders::_1));
 
     // ---- 服务 ----
     srv_get_ = this->create_service<StateGet>(
@@ -182,31 +191,60 @@ class StateMgrNode : public rclcpp::Node {
     }
   }
 
-  // 远控会话生命周期：ENTERED → REMOTE_DRIVE；EXITED/EXPIRED/REJECTED → IDLE + 停车
+  // 远控会话开关（协议 2.2.5 cmd/device）：
+  //   ENTER_REMOTE → 切 REMOTE_DRIVE，成功则登记活动会话
+  //   EXIT_REMOTE  → 切 IDLE + 清会话 + 强制停车（即使转移被拒也清会话/停车，安全兜底）
+  // 其余 command（SET_TEMPERATURE/FORCE_UNLOCK/STOP）由对应业务/驱动节点消费，此处忽略。
   // 状态机已显式允许 IDLE↔REMOTE_DRIVE（state_machine.cpp L78/L83）；其余态（如 MAKING）
   // 进入 REMOTE_DRIVE 会被互斥裁决拒绝，reason 透传给云端审计。
-  void remote_session_callback(const RemoteSession::SharedPtr msg) {
-    const std::string reason =
-        "remote_session sid=" + msg->control_session_id +
-        " op=" + msg->operator_id + " reason=" + msg->reason;
-    if (msg->state == RemoteSession::STATE_ENTERED) {
-      auto r = core_.request_transition(CartState::STATE_REMOTE_DRIVE,
-                                        "cloud_remote", reason);
-      RCLCPP_INFO(this->get_logger(), "remote ENTERED -> REMOTE_DRIVE %s: %s",
+  void device_command_callback(const DeviceCommand::SharedPtr msg) {
+    using D = DeviceCommand;
+    const int64_t now = now_ms();
+    if (msg->command == D::CMD_ENTER_REMOTE) {
+      auto r = core_.request_transition(
+          CartState::STATE_REMOTE_DRIVE, "cloud_remote",
+          "ENTER_REMOTE sid=" + msg->control_session_id + " auth=" + msg->auth_ref);
+      RCLCPP_INFO(this->get_logger(), "ENTER_REMOTE -> REMOTE_DRIVE %s: %s",
                   r.accepted ? "OK" : "REJECTED", r.message.c_str());
-      if (r.accepted) publish_snapshot();
-    } else {
-      // EXITED / EXPIRED / REJECTED：回到 IDLE 并强制停车（安全兜底）
-      auto r = core_.request_transition(CartState::STATE_IDLE, "cloud_remote", reason);
-      publish_remote_stop();
-      RCLCPP_INFO(this->get_logger(), "remote state=%u -> IDLE %s: %s",
-                  msg->state, r.accepted ? "OK" : "REJECTED", r.message.c_str());
-      if (r.accepted) publish_snapshot();
+      if (r.accepted) {
+        core_.remote_enter(msg->control_session_id, now);
+        publish_snapshot();
+      }
+    } else if (msg->command == D::CMD_EXIT_REMOTE) {
+      auto r = core_.request_transition(
+          CartState::STATE_IDLE, "cloud_remote",
+          "EXIT_REMOTE sid=" + msg->control_session_id);
+      core_.remote_exit();
+      publish_cmd_stop();
+      RCLCPP_INFO(this->get_logger(), "EXIT_REMOTE -> IDLE %s: %s",
+                  r.accepted ? "OK" : "REJECTED", r.message.c_str());
+      publish_snapshot();
     }
   }
 
-  // 下发全零 /cmd_vel：断连/拒绝时立即停车，避免最后一帧指令持续执行
-  void publish_remote_stop() {
+  // 远控运动仲裁转发（协议 2.2.4 cmd/motion）：仅当 core 放行（REMOTE_DRIVE +
+  // 会话匹配 + seq 单调递增 + 未过期）才透传为 /cmd_vel；否则丢弃。放行帧的
+  // expire_at_ms / seq 同时透传，由底盘驱动再做一次兜底。
+  void motion_callback(const MotionCommand::SharedPtr msg) {
+    if (!core_.admit_motion(msg->control_session_id, msg->seq,
+                            msg->expire_at_ms, now_ms())) {
+      return;  // 丢弃：状态外 / 非授权会话 / 乱序回退 / 过期帧
+    }
+    CmdVel c;
+    c.header = msg->header;            // ProtocolHeader 透传（msg_id/timestamp/cart_id/ver）
+    c.linear_x = msg->linear_x;
+    c.linear_y = 0.0f;                 // 差速底盘横移恒为 0
+    c.angular_z = msg->angular_z;
+    c.enable = msg->enable;
+    c.source = CmdVel::SRC_CLOUD;
+    c.control_session_id = msg->control_session_id;
+    c.seq = msg->seq;
+    c.expire_at_ms = msg->expire_at_ms;
+    pub_cmd_vel_->publish(c);
+  }
+
+  // 下发全零 /cmd_vel：会话结束/看门狗过期时立即停车，避免最后一帧指令持续执行
+  void publish_cmd_stop() {
     CmdVel c;
     c.header.timestamp_ms = now_ms();
     c.header.protocol_version = "1.3";
@@ -214,7 +252,7 @@ class StateMgrNode : public rclcpp::Node {
     c.angular_z = 0.0f;
     c.enable = false;
     c.source = robot_msgs::msg::CmdVel::SRC_CLOUD;
-    pub_cmd_stop_->publish(c);
+    pub_cmd_vel_->publish(c);
   }
 
   // -------------------------------------------------------------------------
@@ -318,6 +356,19 @@ class StateMgrNode : public rclcpp::Node {
                   core_.current_message().c_str());
       publish_snapshot();
     }
+
+    // 远控运动看门狗（协议 2.2.4）：REMOTE_DRIVE 期间超过 motion_watchdog_ms_ 无有效帧 → 强制停车
+    if (core_.motion_stale(now, motion_watchdog_ms_)) {
+      RCLCPP_WARN(this->get_logger(), "remote motion stale >%ldms -> force stop",
+                  motion_watchdog_ms_);
+      publish_cmd_stop();
+    }
+    // 状态已离开 REMOTE_DRIVE（如心跳降级 FAULT）但会话未清理 → 清会话 + 停车兜底
+    if (core_.current_state() != CartState::STATE_REMOTE_DRIVE &&
+        !core_.active_session_id().empty()) {
+      core_.remote_exit();
+      publish_cmd_stop();
+    }
   }
 
   // ---- 核心（纯逻辑，内部已加锁）----
@@ -328,6 +379,7 @@ class StateMgrNode : public rclcpp::Node {
   int64_t heartbeat_timeout_ms_{1500};
   int64_t self_check_timeout_ms_{15000};
   bool react_to_critical_alarm_{true};
+  int64_t motion_watchdog_ms_{500};
   int64_t start_ms_{0};
 
   // ---- 遥测快照（回调写、发布读，加锁保护）----
@@ -347,8 +399,9 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<BatteryStatus>::SharedPtr sub_bms_;
   rclcpp::Subscription<GeoLocation>::SharedPtr sub_gps_;
   rclcpp::Subscription<AlarmEvent>::SharedPtr sub_alarm_;
-  rclcpp::Subscription<RemoteSession>::SharedPtr sub_remote_session_;
-  rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_stop_;
+  rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_cmd_;
+  rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
+  rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_vel_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::TimerBase::SharedPtr publish_timer_;

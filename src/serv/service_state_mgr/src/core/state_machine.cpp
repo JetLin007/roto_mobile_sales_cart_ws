@@ -270,5 +270,53 @@ void StateMachine::tick(int64_t now_ms, int64_t timeout_ms,
   }
 }
 
+// ---------------------------------------------------------------------------
+// 远控会话与运动仲裁（协议 2.2.4 cmd/motion / 架构 §6.9）
+// ---------------------------------------------------------------------------
+void StateMachine::remote_enter(const std::string & session_id, int64_t now_ms) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  active_session_id_ = session_id;
+  last_motion_seq_ = 0;      // 新会话重置序号基线（首帧 seq>=1 即可通过）
+  last_motion_ms_ = now_ms;  // 以进入时刻作为首帧基准，避免立即被判过期
+}
+
+void StateMachine::remote_exit() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  active_session_id_.clear();
+  last_motion_seq_ = 0;
+  last_motion_ms_ = 0;
+}
+
+std::string StateMachine::active_session_id() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return active_session_id_;
+}
+
+bool StateMachine::admit_motion(const std::string & session_id, uint32_t seq,
+                                int64_t expire_at_ms, int64_t now_ms) {
+  using C = robot_msgs::msg::CartState;
+  std::lock_guard<std::mutex> lk(mtx_);
+  // 1) 仅 REMOTE_DRIVE 态放行运动帧（互斥兜底：制作/OTA/故障期间一律丢弃）
+  if (state_ != C::STATE_REMOTE_DRIVE) return false;
+  // 2) 会话必须匹配活动会话
+  if (session_id.empty() || session_id != active_session_id_) return false;
+  // 3) seq 严格大于上一帧（单调递增；乱序/回退/重复丢弃）
+  if (seq <= last_motion_seq_) return false;
+  // 4) 未过期
+  if (expire_at_ms > 0 && now_ms >= expire_at_ms) return false;
+  last_motion_seq_ = seq;
+  last_motion_ms_ = now_ms;
+  return true;
+}
+
+bool StateMachine::motion_stale(int64_t now_ms, int64_t timeout_ms) const {
+  using C = robot_msgs::msg::CartState;
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (state_ != C::STATE_REMOTE_DRIVE) return false;
+  if (active_session_id_.empty()) return false;
+  if (last_motion_ms_ <= 0) return true;  // 进入后从未收到有效帧 → 视为过期
+  return (now_ms - last_motion_ms_) > timeout_ms;
+}
+
 }  // namespace core
 }  // namespace service_state_mgr

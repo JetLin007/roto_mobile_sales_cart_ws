@@ -47,14 +47,10 @@ add_executable(comm_mqtt_cloud
 ament_target_dependencies(comm_mqtt_cloud rclcpp robot_msgs std_msgs nlohmann_json)
 target_link_libraries(comm_mqtt_cloud roto_codec PahoMqttCpp::paho-mqttpp3)
 
-# 由 comm_remote_handle 并入：MQTT 遥杆 → ROS 底盘指令
-add_executable(comm_remote_handle
-  remote_handle.cpp
-)
-ament_target_dependencies(comm_remote_handle rclcpp robot_msgs std_msgs nlohmann_json)
-target_link_libraries(comm_remote_handle PahoMqttCpp::paho-mqttpp3)
+# 注：原 comm_remote_handle（订阅 MQTT remote/joystick 旧格式 x/z）已废弃。
+# 远控运动统一走协议 2.2.4 cmd/motion → /motion/command → state_mgr 仲裁 → /cmd_vel。
 
-install(TARGETS comm_mqtt_cloud comm_remote_handle
+install(TARGETS comm_mqtt_cloud
   DESTINATION lib/${PROJECT_NAME}
 )
 
