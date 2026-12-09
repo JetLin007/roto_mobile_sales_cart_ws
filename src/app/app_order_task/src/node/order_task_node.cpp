@@ -1,0 +1,310 @@
+// =============================================================================
+// order_task_node.cpp — 订单/任务编排 ROS 壳（架构 v1.2 §6.1 / §6.7，协议 v1.3）
+// -----------------------------------------------------------------------------
+// 分层（接口裁决 D6）：本文件只做 ROS 适配——
+//   - 订阅 /order/command、/order/cancel、/task/query（来自 cloud/local 桥）
+//   - 客户端调用 /state/get、/state/set（Phase 2 service_state_mgr）
+//   - 发布 /cmd/ack、/task/event（单一事实源，cloud/local 两桥各订阅一份）
+//   - 驱动 IActionExecutor（当前注入 SimulatedExecutor，硬件就绪后换真实执行器）
+//   所有业务裁决（查重/墓碑/过期/取消三态/数量恒等）都在 core/order_book 里，
+//   本文件不写状态分支。
+//
+// 订单主流程（§6.1）：
+//   cmd/order → 查重/墓碑/过期 → cmd/ack(RECEIVED) → /state/get(仅 IDLE 接单)
+//             → /state/set(MAKING) → 并行执行 actions → task/event(递增版本)
+//             → 全部终态 → /state/set(IDLE)
+// 状态非 IDLE 时接单 → cmd/ack(FAILED, BUSY, retryable=true)，云端可重试。
+// =============================================================================
+#include "rclcpp/rclcpp.hpp"
+#include "app_order_task/core/action_executor.hpp"
+#include "app_order_task/core/order_book.hpp"
+
+#include "robot_msgs/msg/cancel_result.hpp"
+#include "robot_msgs/msg/cart_state.hpp"
+#include "robot_msgs/msg/command_ack.hpp"
+#include "robot_msgs/msg/order_cancel.hpp"
+#include "robot_msgs/msg/order_command.hpp"
+#include "robot_msgs/msg/task_event.hpp"
+#include "robot_msgs/msg/task_query.hpp"
+#include "robot_msgs/srv/state_get.hpp"
+#include "robot_msgs/srv/state_set.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <string>
+#include <vector>
+
+using robot_msgs::msg::CommandAck;
+using robot_msgs::msg::OrderCancel;
+using robot_msgs::msg::OrderCommand;
+using robot_msgs::msg::TaskEvent;
+using robot_msgs::msg::TaskQuery;
+using robot_msgs::srv::StateGet;
+using robot_msgs::srv::StateSet;
+namespace core = app_order_task::core;
+
+class OrderTaskNode : public rclcpp::Node {
+ public:
+  OrderTaskNode() : Node("order_task") {
+    // ---- 参数 ----
+    this->declare_parameter("cart_id", "cart-0000001");
+    this->declare_parameter("executor_tick_ms", 100);  // 模拟执行器推进步长
+    cart_id_ = this->get_parameter("cart_id").as_string();
+    const int tick_ms = this->get_parameter("executor_tick_ms").as_int();
+
+    // ---- 发布者 ----
+    pub_ack_ = this->create_publisher<CommandAck>("/cmd/ack", 10);
+    pub_event_ = this->create_publisher<TaskEvent>("/task/event", 10);
+
+    // ---- 订阅者 ----
+    sub_order_ = this->create_subscription<OrderCommand>(
+        "/order/command", 10,
+        std::bind(&OrderTaskNode::on_order, this, std::placeholders::_1));
+    sub_cancel_ = this->create_subscription<OrderCancel>(
+        "/order/cancel", 10,
+        std::bind(&OrderTaskNode::on_cancel, this, std::placeholders::_1));
+    sub_query_ = this->create_subscription<TaskQuery>(
+        "/task/query", 10,
+        std::bind(&OrderTaskNode::on_query, this, std::placeholders::_1));
+
+    // ---- 服务客户端 ----
+    cli_get_ = this->create_client<StateGet>("/state/get");
+    cli_set_ = this->create_client<StateSet>("/state/set");
+
+    // ---- 执行器（模拟；硬件就绪后换 PeripheralCmd 客户端实现）----
+    executor_ = std::make_shared<core::SimulatedExecutor>();
+    exec_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(tick_ms),
+        std::bind(&OrderTaskNode::executor_tick, this));
+
+    RCLCPP_INFO(this->get_logger(), "order_task started: cart_id=%s", cart_id_.c_str());
+  }
+
+ private:
+  int64_t now_ms() const { return this->now().nanoseconds() / 1'000'000; }
+  std::string gen_msg_id() { return cart_id_ + "-order-" + std::to_string(++seq_); }
+
+  // -------------------------------------------------------------------------
+  // 发布 cmd/ack（统一封装，字段对齐协议 2.2.4）
+  // -------------------------------------------------------------------------
+  void publish_ack(const std::string & ack_msg_id, const std::string & ack_topic,
+                   uint8_t status, const std::vector<robot_msgs::msg::CancelResult> & cancels,
+                   uint8_t query_result, bool retryable,
+                   const std::string & task_id = "", const std::string & error_code = "") {
+    CommandAck a;
+    a.header.msg_id = gen_msg_id();
+    a.header.timestamp_ms = now_ms();
+    a.header.protocol_version = "1.3";
+    a.header.cart_id = cart_id_;
+    a.ack_msg_id = ack_msg_id;
+    a.ack_topic = ack_topic;
+    a.status = status;
+    a.task_id = task_id;
+    a.query_result = query_result;
+    a.cancel_results = cancels;
+    a.error_code = error_code;
+    a.retryable = retryable;
+    // unexecuted：整 ack 的 unexecuted 语义对 ack 本身无意义，置 false；
+    // 具体动作的 unexecuted 在 cancel_results 内表达。
+    a.unexecuted = false;
+    pub_ack_->publish(a);
+  }
+
+  // 发布 task/event 全量快照（协议 2.2.7：每次全量 + 递增版本）
+  void publish_event(const std::string & task_id, const std::string & query_msg_id) {
+    TaskEvent ev;
+    if (!book_.build_event(task_id, query_msg_id, ev)) return;
+    ev.header.msg_id = gen_msg_id();
+    ev.header.timestamp_ms = now_ms();
+    ev.header.protocol_version = "1.3";
+    ev.header.cart_id = cart_id_;
+    pub_event_->publish(ev);
+  }
+
+  // -------------------------------------------------------------------------
+  // /state/get 同步调用（MultiThreadedExecutor 下不阻塞执行器线程）
+  // -------------------------------------------------------------------------
+  bool get_state(uint8_t & out_state) {
+    auto req = std::make_shared<StateGet::Request>();
+    auto fut = cli_get_->async_send_request(req);
+    if (rclcpp::spin_until_future_complete(this->shared_from_this(), fut,
+                                           std::chrono::seconds(2)) !=
+        rclcpp::FutureReturnCode::SUCCESS) {
+      RCLCPP_ERROR(this->get_logger(), "/state/get 调用超时/失败");
+      return false;
+    }
+    out_state = fut.get()->system_state;
+    return true;
+  }
+
+  // /state/set 同步调用，返回是否接受
+  bool set_state(uint8_t target, const std::string & reason) {
+    auto req = std::make_shared<StateSet::Request>();
+    req->target_state = target;
+    req->requester = "order_task";
+    req->reason = reason;
+    auto fut = cli_set_->async_send_request(req);
+    if (rclcpp::spin_until_future_complete(this->shared_from_this(), fut,
+                                           std::chrono::seconds(2)) !=
+        rclcpp::FutureReturnCode::SUCCESS) {
+      RCLCPP_ERROR(this->get_logger(), "/state/set 调用超时/失败");
+      return false;
+    }
+    return fut.get()->accepted;
+  }
+
+  // -------------------------------------------------------------------------
+  // 订单受理（cmd/order → /order/command）
+  // -------------------------------------------------------------------------
+  void on_order(const OrderCommand::SharedPtr cmd) {
+    const int64_t now = now_ms();
+    const std::string & ack_id = cmd->header.msg_id;
+    auto acc = book_.record_order(*cmd, now);
+
+    switch (acc.outcome) {
+      case core::OrderBook::AcceptOutcome::TOMBSTONED:
+        // 取消先于订单到达：拒绝执行
+        publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
+                    CommandAck::QR_NONE, false, cmd->task_id, acc.error_code);
+        publish_event(cmd->task_id, "");
+        return;
+      case core::OrderBook::AcceptOutcome::EXPIRED:
+        // 已过最晚启动时刻：拒绝执行
+        publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
+                    CommandAck::QR_NONE, false, cmd->task_id, acc.error_code);
+        publish_event(cmd->task_id, "");
+        return;
+      case core::OrderBook::AcceptOutcome::DUPLICATE:
+        // 幂等重试：不重复执行，重发当前全量快照供云端对账
+        publish_event(cmd->task_id, "");
+        publish_ack(ack_id, "cmd/order", CommandAck::ACK_SUCCESS, {},
+                    CommandAck::QR_NONE, false, cmd->task_id);
+        return;
+      case core::OrderBook::AcceptOutcome::ACCEPTED:
+        break;
+    }
+
+    // 1) 立即回 RECEIVED（协议 2.2.4：收到即回执，异步处理后续）
+    publish_ack(ack_id, "cmd/order", CommandAck::ACK_RECEIVED, {},
+                CommandAck::QR_NONE, true, cmd->task_id);
+
+    // 2) 状态门禁：仅 IDLE 允许接单（架构 §6.6 禁止操作表）
+    uint8_t st = 0;
+    if (!get_state(st) || st != robot_msgs::msg::CartState::STATE_IDLE) {
+      publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
+                  CommandAck::QR_NONE, true, cmd->task_id, "BUSY");
+      publish_event(cmd->task_id, "");  // 账本仍为 QUEUED，云端可重试
+      RCLCPP_WARN(this->get_logger(),
+                  "task %s rejected: not IDLE (state=%d), BUSY retryable",
+                  cmd->task_id.c_str(), st);
+      return;
+    }
+
+    // 3) /state/set(MAKING)：进入制作态（互斥：制作中禁止接单/运动/OTA）
+    if (!set_state(robot_msgs::msg::CartState::STATE_MAKING,
+                   "订单 " + cmd->task_id + " 开始制作")) {
+      publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
+                  CommandAck::QR_NONE, true, cmd->task_id, "BUSY");
+      publish_event(cmd->task_id, "");
+      return;
+    }
+
+    // 4) 发布初始全量快照（全部 QUEUED，event_version=1）
+    publish_event(cmd->task_id, "");
+
+    // 5) 并行启动所有动作（模拟执行器；结果经 on_action_result 回流）
+    for (const auto & a : cmd->actions) {
+      executor_->start(cmd->task_id, a, now,
+                       std::bind(&OrderTaskNode::on_action_result, this,
+                                 std::placeholders::_1, std::placeholders::_2));
+    }
+    RCLCPP_INFO(this->get_logger(), "task %s accepted, %zu actions dispatched",
+                cmd->task_id.c_str(), cmd->actions.size());
+  }
+
+  // -------------------------------------------------------------------------
+  // 外设结果回流：更新账本 → 推快照 → 全部终态则回 IDLE
+  // -------------------------------------------------------------------------
+  void on_action_result(const std::string & task_id,
+                        const robot_msgs::msg::PeripheralResult & res) {
+    auto ar = book_.apply_result(task_id, res);
+    if (ar.changed) publish_event(task_id, "");
+    if (ar.all_final) {
+      RCLCPP_INFO(this->get_logger(), "task %s all actions final (v%d), back to IDLE",
+                  task_id.c_str(), ar.event_version);
+      set_state(robot_msgs::msg::CartState::STATE_IDLE, "任务 " + task_id + " 完成");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 取消（cmd/cancel → /order/cancel，架构 §6.7）
+  // -------------------------------------------------------------------------
+  void on_cancel(const OrderCancel::SharedPtr cmd) {
+    std::vector<robot_msgs::msg::CancelResult> results;
+    const bool existed = book_.apply_cancel(*cmd, results);
+
+    // 取消已受理：回 SUCCESS + cancel_results（未知任务也已记墓碑，同样回执）
+    publish_ack(cmd->header.msg_id, "cmd/cancel", CommandAck::ACK_SUCCESS, results,
+                CommandAck::QR_NONE, false, cmd->task_id);
+    if (existed) {
+      publish_event(cmd->task_id, "");  // 推送更新后的动作状态
+      // 若取消后任务全部终态 → 收尾回 IDLE
+      if (book_.is_task_final(cmd->task_id)) {
+        set_state(robot_msgs::msg::CartState::STATE_IDLE,
+                  "任务 " + cmd->task_id + " 已取消");
+      }
+    }
+    RCLCPP_INFO(this->get_logger(), "cancel task %s processed (existed=%d, results=%zu)",
+                cmd->task_id.c_str(), existed, results.size());
+  }
+
+  // -------------------------------------------------------------------------
+  // 查询对账（cmd/query → /task/query，架构 §6.7）
+  // -------------------------------------------------------------------------
+  void on_query(const TaskQuery::SharedPtr cmd) {
+    TaskEvent ev;
+    if (book_.build_event(cmd->task_id, cmd->header.msg_id, ev)) {
+      // 命中：返回 task/event 全量结果（query_msg_id 已由账本填入）
+      ev.header.msg_id = gen_msg_id();
+      ev.header.timestamp_ms = now_ms();
+      ev.header.protocol_version = "1.3";
+      ev.header.cart_id = cart_id_;
+      pub_event_->publish(ev);
+    } else {
+      // 未命中：回 cmd/ack FAILED + QR_NOT_FOUND
+      publish_ack(cmd->header.msg_id, "cmd/query", CommandAck::ACK_FAILED, {},
+                  CommandAck::QR_NOT_FOUND, false, cmd->task_id, "TASK_NOT_FOUND");
+    }
+  }
+
+  // 执行器时间驱动
+  void executor_tick() { executor_->tick(now_ms()); }
+
+  // ---- 成员 ----
+  core::OrderBook book_;                              // 纯逻辑账本（内部已加锁）
+  std::shared_ptr<core::IActionExecutor> executor_;   // 当前注入模拟执行器
+  std::string cart_id_;
+  std::atomic<uint64_t> seq_{0};
+
+  rclcpp::Publisher<CommandAck>::SharedPtr pub_ack_;
+  rclcpp::Publisher<TaskEvent>::SharedPtr pub_event_;
+  rclcpp::Subscription<OrderCommand>::SharedPtr sub_order_;
+  rclcpp::Subscription<OrderCancel>::SharedPtr sub_cancel_;
+  rclcpp::Subscription<TaskQuery>::SharedPtr sub_query_;
+  rclcpp::Client<StateGet>::SharedPtr cli_get_;
+  rclcpp::Client<StateSet>::SharedPtr cli_set_;
+  rclcpp::TimerBase::SharedPtr exec_timer_;
+};
+
+int main(int argc, char ** argv) {
+  rclcpp::init(argc, argv);
+  // 多线程执行器：节点回调里同步调用 /state/get|set 时，
+  // spin_until_future_complete 可在另一线程处理响应，避免死锁。
+  rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), 2);
+  auto node = std::make_shared<OrderTaskNode>();
+  exec.add_node(node);
+  exec.spin();
+  rclcpp::shutdown();
+  return 0;
+}

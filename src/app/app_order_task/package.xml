@@ -3,14 +3,15 @@
 <package format="3">
   <name>app_order_task</name>
   <version>0.1.0</version>
-  <description>Order task scheduler: receives orders and controls chassis</description>
+  <description>订单/任务编排：消费 cmd/order|cancel|query，裁决状态机，产出 cmd/ack 与 task/event（协议 v1.3）</description>
   <maintainer email="roto@example.com">roto</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>robot_msgs</depend>
-  <depend>std_msgs</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
