@@ -11,6 +11,8 @@
   <depend>rclcpp</depend>
   <depend>robot_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>nlohmann-json-dev</depend>
+  <depend>service_cloud_comm</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

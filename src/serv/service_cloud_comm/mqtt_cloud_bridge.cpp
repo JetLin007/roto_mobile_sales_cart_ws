@@ -5,14 +5,27 @@
 #include "robot_msgs/msg/geo_location.hpp"
 #include "robot_msgs/msg/ota_command.hpp"
 #include "robot_msgs/msg/ota_status.hpp"
+#include "robot_msgs/msg/order_command.hpp"
+#include "robot_msgs/msg/order_cancel.hpp"
+#include "robot_msgs/msg/task_query.hpp"
+#include "robot_msgs/msg/motion_command.hpp"
+#include "robot_msgs/msg/device_command.hpp"
+#include "robot_msgs/msg/config_update.hpp"
+#include "robot_msgs/msg/time_sync_response.hpp"
+#include "robot_msgs/msg/time_sync_request.hpp"
+#include "robot_msgs/msg/command_ack.hpp"
+#include "robot_msgs/msg/task_event.hpp"
+#include "robot_msgs/msg/cart_state.hpp"
+#include "robot_msgs/msg/rfid_inventory.hpp"
 #include "service_cloud_comm/core/ota_codec.hpp"
-#include "std_msgs/msg/string.hpp"
+#include "service_cloud_comm/core/cloud_codec.hpp"
 #include <mqtt/async_client.h>
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <string>
 
 using json = nlohmann::json;
 
@@ -41,9 +54,30 @@ public:
     this->declare_parameter("cloud_password", "");
     this->declare_parameter("device_id", "cart_001");
     this->declare_parameter("report_interval_ms", 5000);
+    // OTA 主题（保持既有参数名与默认值，兼容现有启动脚本与验证工具）
     this->declare_parameter("ota_app_topic", "ota/app/version");
     this->declare_parameter("ota_chassis_topic", "ota/chassis/version");
     this->declare_parameter("ota_status_topic", "ota/status");
+    // v1.3 下行主题（Cloud → RK）
+    this->declare_parameter("order_topic", "cmd/order");
+    this->declare_parameter("cancel_topic", "cmd/cancel");
+    this->declare_parameter("query_topic", "cmd/query");
+    this->declare_parameter("motion_topic", "cmd/motion");
+    this->declare_parameter("device_topic", "cmd/device");
+    this->declare_parameter("config_topic", "config/update");
+    this->declare_parameter("time_sync_resp_topic", "cmd/time_sync_resp");
+    // v1.3 上行主题（RK → Cloud）
+    this->declare_parameter("ack_topic", "cmd/ack");
+    this->declare_parameter("task_event_topic", "task/event");
+    this->declare_parameter("state_report_topic", "state/report");
+    this->declare_parameter("rfid_topic", "rfid/inventory");
+    this->declare_parameter("alarm_notify_topic", "alarm/notify");
+    this->declare_parameter("time_sync_req_topic", "cmd/time_sync_req");
+    // 下行订阅 QoS：协议要求命令类 QoS1，运动类 QoS0；默认按协议，
+    // 若联调 broker 对 QoS1 有兼容问题可整体下调为 0。
+    this->declare_parameter("cloud_downlink_qos", 1);
+    this->declare_parameter("motion_qos", 0);
+    this->declare_parameter("cloud_uplink_qos", 1);
 
     std::string broker = get_parameter("cloud_broker").as_string();
     int port = static_cast<int>(get_parameter("cloud_port").as_int());
@@ -51,15 +85,85 @@ public:
     std::string password = get_parameter("cloud_password").as_string();
     device_id_ = get_parameter("device_id").as_string();
     int interval = static_cast<int>(get_parameter("report_interval_ms").as_int());
+    report_interval_ms_ = interval;
+
     ota_app_topic_ = get_parameter("ota_app_topic").as_string();
     ota_chassis_topic_ = get_parameter("ota_chassis_topic").as_string();
     ota_status_topic_ = get_parameter("ota_status_topic").as_string();
+    order_topic_ = get_parameter("order_topic").as_string();
+    cancel_topic_ = get_parameter("cancel_topic").as_string();
+    query_topic_ = get_parameter("query_topic").as_string();
+    motion_topic_ = get_parameter("motion_topic").as_string();
+    device_topic_ = get_parameter("device_topic").as_string();
+    config_topic_ = get_parameter("config_topic").as_string();
+    time_sync_resp_topic_ = get_parameter("time_sync_resp_topic").as_string();
+    ack_topic_ = get_parameter("ack_topic").as_string();
+    task_event_topic_ = get_parameter("task_event_topic").as_string();
+    state_report_topic_ = get_parameter("state_report_topic").as_string();
+    rfid_topic_ = get_parameter("rfid_topic").as_string();
+    alarm_notify_topic_ = get_parameter("alarm_notify_topic").as_string();
+    time_sync_req_topic_ = get_parameter("time_sync_req_topic").as_string();
+    downlink_qos_ = static_cast<int>(get_parameter("cloud_downlink_qos").as_int());
+    motion_qos_ = static_cast<int>(get_parameter("motion_qos").as_int());
+    uplink_qos_ = static_cast<int>(get_parameter("cloud_uplink_qos").as_int());
 
-    // 先建好 ROS 侧 OTA 通道，避免 MQTT 回调早于发布者创建而空指针
+    // ===== ROS 侧：先建好所有发布/订阅，避免 MQTT 回调早于发布者创建而空指针 =====
+    // OTA 下行（保持不变）
     pub_ota_cmd_ = this->create_publisher<robot_msgs::msg::OtaCommand>("/ota/command", 10);
     sub_ota_status_ = this->create_subscription<robot_msgs::msg::OtaStatus>(
       "/ota/status", 10,
       std::bind(&MqttCloudBridge::ota_status_callback, this, std::placeholders::_1));
+
+    // v1.3 下行：MQTT → ROS 业务节点
+    pub_order_ = this->create_publisher<robot_msgs::msg::OrderCommand>("/order/command", 10);
+    pub_cancel_ = this->create_publisher<robot_msgs::msg::OrderCancel>("/order/cancel", 10);
+    pub_query_ = this->create_publisher<robot_msgs::msg::TaskQuery>("/task/query", 10);
+    pub_motion_ = this->create_publisher<robot_msgs::msg::MotionCommand>("/motion/command", 10);
+    pub_device_ = this->create_publisher<robot_msgs::msg::DeviceCommand>("/device/command", 10);
+    pub_config_ = this->create_publisher<robot_msgs::msg::ConfigUpdate>("/config/update", 10);
+    pub_time_resp_ = this->create_publisher<robot_msgs::msg::TimeSyncResponse>("/time_sync/response", 10);
+
+    // v1.3 上行：ROS 业务节点 → MQTT 云端
+    sub_cloud_ack_ = this->create_subscription<robot_msgs::msg::CommandAck>(
+      "/cloud/ack", 10,
+      std::bind(&MqttCloudBridge::cloud_ack_callback, this, std::placeholders::_1));
+    // task/event 与内网 local/task/event 同构（协议 3.2.2），业务节点只发一份
+    // 到 /task/event，云端桥与内网桥各订阅一份分别转发，避免双写漂移。
+    sub_cloud_task_event_ = this->create_subscription<robot_msgs::msg::TaskEvent>(
+      "/task/event", 10,
+      std::bind(&MqttCloudBridge::cloud_task_event_callback, this, std::placeholders::_1));
+    sub_cloud_state_ = this->create_subscription<robot_msgs::msg::CartState>(
+      "/cloud/state", 10,
+      std::bind(&MqttCloudBridge::cloud_state_callback, this, std::placeholders::_1));
+    sub_cloud_rfid_ = this->create_subscription<robot_msgs::msg::RfidInventory>(
+      "/cloud/rfid", 10,
+      std::bind(&MqttCloudBridge::cloud_rfid_callback, this, std::placeholders::_1));
+    sub_cloud_alarm_ = this->create_subscription<robot_msgs::msg::AlarmEvent>(
+      "/cloud/alarm", 10,
+      std::bind(&MqttCloudBridge::cloud_alarm_callback, this, std::placeholders::_1));
+    sub_time_req_ = this->create_subscription<robot_msgs::msg::TimeSyncRequest>(
+      "/cloud/time_sync_req", 10,
+      std::bind(&MqttCloudBridge::time_sync_req_callback, this, std::placeholders::_1));
+
+    // 原始传感器订阅（用于 state/report 的过渡期遥测；Phase 2 service_state_mgr
+    // 上线后将通过 /cloud/state 接管，届时本桥会自动停止本地拼装）
+    sub_bms_ = this->create_subscription<robot_msgs::msg::BatteryStatus>(
+      "/battery/status", 10,
+      std::bind(&MqttCloudBridge::bms_callback, this, std::placeholders::_1));
+    sub_gps_ = this->create_subscription<robot_msgs::msg::GeoLocation>(
+      "/gps/fix", 10,
+      std::bind(&MqttCloudBridge::gps_callback, this, std::placeholders::_1));
+    sub_chassis_ = this->create_subscription<robot_msgs::msg::ChassisStatus>(
+      "/chassis/status", 10,
+      std::bind(&MqttCloudBridge::chassis_callback, this, std::placeholders::_1));
+    // 兼容存量 app_alarm_warn 发布到 /alarm（v1.3 规范路径是 /cloud/alarm，两者都接）
+    sub_alarm_legacy_ = this->create_subscription<robot_msgs::msg::AlarmEvent>(
+      "/alarm", 10,
+      std::bind(&MqttCloudBridge::cloud_alarm_callback, this, std::placeholders::_1));
+
+    timer_ = this->create_wall_timer(
+      std::chrono::milliseconds(interval),
+      std::bind(&MqttCloudBridge::periodic_report, this));
 
     bool tls = get_parameter("cloud_tls").as_bool();
     std::string uri = (tls ? "ssl://" : "tcp://") + broker + ":" + std::to_string(port);
@@ -67,18 +171,21 @@ public:
 
     // ===== MQTT 连接（paho-mqttpp3 1.5.0 可用 API）=====
     mqtt::connect_options opts;
-    // username/password 空时不调用 set_user_name/set_password —— paho 会在
-    // CONNECT flags 里设对应 bit 但 payload 里是空串；部分 broker 对这种
-    // "声称有 auth 但 payload 是空" 的 CONNECT 解析有问题 (Windows Python broker
-    // 之前就是因为这个 + 它没实现 username/password 字段解析 → offset 错位崩)。
     if (!username.empty()) opts.set_user_name(username);
     if (!password.empty()) opts.set_password(password);
     opts.set_keep_alive_interval(60);
     opts.set_clean_session(true);
-    opts.set_automatic_reconnect(false);  // 关 paho 内部 auto-reconnect，避免和我们的 retry loop 并发
+    opts.set_automatic_reconnect(false);
 
-    // 只有 cloud_tls=True 才 set_ssl，否则 Windows Python broker (paho-mqtt broker)
-    // 在无 TLS 端口 (1883) 上收到 TLS 握手会直接断开，导致后续 subscribe 失败。
+    // 协议 2.2.13：异常断线由 Broker 代发 LWT 小 JSON（system_state=OFFLINE），
+    // 不能发裸字符串；retain=false。
+    json lwt;
+    lwt["msg_id"] = "lwt-" + device_id_;
+    lwt["timestamp"] = 0;  // 预设时刻；云端以实际收到时间判定掉线（协议 2.2.13）
+    lwt["cart_id"] = device_id_;
+    lwt["system_state"] = "OFFLINE";
+    opts.set_will(mqtt::message(state_report_topic_, lwt.dump(), 1, false));
+
     if (tls) {
       mqtt::ssl_options ssl_opts;
       ssl_opts.set_enable_server_cert_auth(true);
@@ -88,29 +195,27 @@ public:
       RCLCPP_INFO(this->get_logger(), "TLS disabled (plain tcp)");
     }
 
-    // 订阅函数（clean_session=true，重连后 paho 不会自动恢复订阅）
-    // 使用 async_subscribe() + token->wait_for() — 比 sync subscribe 更安全：
-    // sync subscribe 在 paho 内部线程遇到 broker disconnect 会 terminate，
-    // 但 async_subscribe 的 token 等待在我们的调用线程里，异常被 catch 到。
-    auto subscribe_ota = [this]() {
+    // 统一订阅：OTA（QoS0，保持既有验证兼容）+ v1.3 下行（按协议 QoS，运动 QoS0）
+    auto subscribe_all = [this]() {
       try {
-        // async_client::subscribe() 返回 token, wait_for() 在我们的线程里等,
-        // 异常被 catch 住不会 terminate
-        auto t1 = mqtt_client_->subscribe(ota_app_topic_, 0);
-        auto t2 = mqtt_client_->subscribe(ota_chassis_topic_, 0);
-        t1->wait_for(std::chrono::seconds(5));
-        t2->wait_for(std::chrono::seconds(5));
-        RCLCPP_INFO(this->get_logger(), "OTA topics subscribed (async, QoS=0)");
+        mqtt_client_->subscribe(ota_app_topic_, 0)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(ota_chassis_topic_, 0)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(order_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(cancel_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(query_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(motion_topic_, motion_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(device_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(config_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(time_sync_resp_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        RCLCPP_INFO(this->get_logger(),
+                    "Cloud MQTT subscribed: OTA + v1.3 downlink (downlink_qos=%d, motion_qos=%d)",
+                    downlink_qos_, motion_qos_);
       } catch (const std::exception & e) {
         RCLCPP_ERROR(this->get_logger(), "subscribe failed: %s", e.what());
       }
     };
 
-    // 统一的 connect + subscribe 函数（带 retry + atomic guard）
-    // - 首次 connect 失败时 retry（connection_lost 不会触发，因为根本没连上）
-    // - connection_lost 触发的 reconnect 也 retry
-    // - 成员 connecting_ 防止 connection_lost 和首次启动同时 spawn 两个线程并发 connect
-    auto connect_and_subscribe = [this, subscribe_ota, opts, uri]() {
+    auto connect_and_subscribe = [this, subscribe_all, opts, uri]() {
       bool expected = false;
       if (!connecting_.compare_exchange_strong(expected, true)) return;
       int attempt = 0;
@@ -121,7 +226,7 @@ public:
           RCLCPP_INFO(this->get_logger(),
                       "Connected to cloud MQTT %s (attempt #%d)", uri.c_str(), attempt);
           publish_error_logged_.store(false);
-          subscribe_ota();
+          subscribe_all();
           resend_last_status();
           connecting_.store(false);
           return;
@@ -136,162 +241,189 @@ public:
       connecting_.store(false);
     };
 
-    // 先设 callback
     callback_handler_ = std::make_unique<MqttCallbackHandler>(
       [this](mqtt::const_message_ptr msg) { this->on_mqtt_message(msg); },
       [this, connect_and_subscribe](const std::string & cause) {
         RCLCPP_WARN(this->get_logger(), "Cloud MQTT lost: %s — reconnecting...", cause.c_str());
-        // connection_lost 触发时 paho 已经自动重连了底层 socket，但
-        // async_client 可能需要我们显式 connect() 才能恢复 callback。
-        // 用统一的 retry loop。
         std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
       });
     mqtt_client_->set_callback(*callback_handler_);
 
-    // 首次 connect + subscribe（带 retry loop，永不放弃直到连上）
     std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
 
-    sub_bms_ = this->create_subscription<robot_msgs::msg::BatteryStatus>(
-      "/battery/status", 10,
-      std::bind(&MqttCloudBridge::bms_callback, this, std::placeholders::_1));
-
-    sub_gps_ = this->create_subscription<robot_msgs::msg::GeoLocation>(
-      "/gps/fix", 10,
-      std::bind(&MqttCloudBridge::gps_callback, this, std::placeholders::_1));
-
-    sub_alarm_ = this->create_subscription<robot_msgs::msg::AlarmEvent>(
-      "/alarm", 10,
-      std::bind(&MqttCloudBridge::alarm_callback, this, std::placeholders::_1));
-
-    sub_chassis_ = this->create_subscription<robot_msgs::msg::ChassisStatus>(
-      "/chassis/status", 10,
-      std::bind(&MqttCloudBridge::chassis_callback, this, std::placeholders::_1));
-
-    pub_report_ = this->create_publisher<std_msgs::msg::String>("/status/report", 10);
-
-    timer_ = this->create_wall_timer(
-      std::chrono::milliseconds(interval),
-      std::bind(&MqttCloudBridge::periodic_report, this));
-
-    RCLCPP_INFO(this->get_logger(), "comm_mqtt_cloud started, report interval: %dms", interval);
+    RCLCPP_INFO(this->get_logger(),
+                "comm_mqtt_cloud started (v1.3 aligned), report interval: %dms, uplink_qos=%d",
+                interval, uplink_qos_);
   }
 
 private:
-  // 云端 MQTT 下行消息分发（paho 回调线程，转发到 ROS 是线程安全的）
+  // 生成进程内单调 msg_id（业务节点自带 msg_id 时不用本函数）
+  std::string gen_msg_id() {
+    return device_id_ + "-" + std::to_string(++msg_seq_);
+  }
+  int64_t now_ms() const { return this->now().nanoseconds() / 1'000'000; }
+
+  // =========================================================================
+  // 云端 MQTT 下行分发（paho 回调线程；publish 到 ROS 线程安全）
+  // =========================================================================
   void on_mqtt_message(mqtt::const_message_ptr msg) {
     const std::string topic = msg->get_topic();
-    if (topic != ota_app_topic_ && topic != ota_chassis_topic_) {
-      RCLCPP_DEBUG(this->get_logger(), "Cloud MQTT msg ignored: %s", topic.c_str());
+
+    // ---- OTA 通道：保持既有解码与转发，完全不动 ----
+    if (topic == ota_app_topic_ || topic == ota_chassis_topic_) {
+      json j = json::parse(msg->to_string(), nullptr, false);
+      if (j.is_discarded()) {
+        RCLCPP_ERROR(this->get_logger(), "OTA payload is not valid JSON on %s", topic.c_str());
+        return;
+      }
+      auto cmd = robot_msgs::msg::OtaCommand();
+      std::string err;
+      if (!service_cloud_comm::core::decode_ota_command(j, device_id_, cmd, err)) {
+        RCLCPP_ERROR(this->get_logger(), "OTA command rejected on %s: %s",
+                     topic.c_str(), err.c_str());
+        return;
+      }
+      pub_ota_cmd_->publish(cmd);
+      RCLCPP_INFO(this->get_logger(), "OTA command forwarded: task=%s module=%u ver=%s",
+                  cmd.ota_task_id.c_str(), cmd.target_module, cmd.target_version.c_str());
       return;
     }
 
+    // ---- v1.3 下行命令 ----
     json j = json::parse(msg->to_string(), nullptr, false);
     if (j.is_discarded()) {
-      RCLCPP_ERROR(this->get_logger(), "OTA payload is not valid JSON on %s", topic.c_str());
+      RCLCPP_ERROR(this->get_logger(), "invalid JSON on %s", topic.c_str());
       return;
     }
-    auto cmd = robot_msgs::msg::OtaCommand();
     std::string err;
-    if (!service_cloud_comm::core::decode_ota_command(j, device_id_, cmd, err)) {
-      // 契约不合法：丢弃并记错，不把半成品指令下发给 ota_app
-      RCLCPP_ERROR(this->get_logger(), "OTA command rejected on %s: %s",
-                   topic.c_str(), err.c_str());
-      return;
+    if (topic == order_topic_) {
+      robot_msgs::msg::OrderCommand m;
+      if (!service_cloud_comm::core::decode_order_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_order_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/order forwarded: order=%s task=%s actions=%zu",
+                  m.order_id.c_str(), m.task_id.c_str(), m.actions.size());
+    } else if (topic == cancel_topic_) {
+      robot_msgs::msg::OrderCancel m;
+      if (!service_cloud_comm::core::decode_order_cancel(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_cancel_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/cancel forwarded: task=%s actions=%zu",
+                  m.task_id.c_str(), m.action_ids.size());
+    } else if (topic == query_topic_) {
+      robot_msgs::msg::TaskQuery m;
+      if (!service_cloud_comm::core::decode_task_query(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_query_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/query forwarded: task=%s", m.task_id.c_str());
+    } else if (topic == motion_topic_) {
+      robot_msgs::msg::MotionCommand m;
+      if (!service_cloud_comm::core::decode_motion_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_motion_->publish(m);
+    } else if (topic == device_topic_) {
+      robot_msgs::msg::DeviceCommand m;
+      if (!service_cloud_comm::core::decode_device_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_device_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/device forwarded: target=%s module=%s cmd=%u",
+                  m.target.c_str(), m.module_id.c_str(), m.command);
+    } else if (topic == config_topic_) {
+      robot_msgs::msg::ConfigUpdate m;
+      if (!service_cloud_comm::core::decode_config_update(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_config_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "config/update forwarded: config=%s ver=%s action=%u",
+                  m.config_id.c_str(), m.version.c_str(), m.action);
+    } else if (topic == time_sync_resp_topic_) {
+      robot_msgs::msg::TimeSyncResponse m;
+      if (!service_cloud_comm::core::decode_time_sync_response(j, device_id_, m, err)) { reject(topic, err); return; }
+      // 协议 2.2.8：t4 = 车端收到响应的瞬间
+      m.t4 = now_ms();
+      m.header.timestamp_ms = m.t4;
+      pub_time_resp_->publish(m);
+    } else {
+      RCLCPP_DEBUG(this->get_logger(), "Cloud MQTT msg ignored: %s", topic.c_str());
     }
-    pub_ota_cmd_->publish(cmd);
-    RCLCPP_INFO(this->get_logger(), "OTA command forwarded: task=%s module=%u ver=%s",
-                cmd.ota_task_id.c_str(), cmd.target_module, cmd.target_version.c_str());
   }
 
-  // OtaStatus -> ota/status JSON
+  void reject(const std::string & topic, const std::string & err) {
+    RCLCPP_ERROR(this->get_logger(), "payload rejected on %s: %s", topic.c_str(), err.c_str());
+  }
+
+  // =========================================================================
+  // v1.3 上行回调（ROS → MQTT）
+  // =========================================================================
+  void cloud_ack_callback(const robot_msgs::msg::CommandAck::SharedPtr msg) {
+    publish_mqtt(ack_topic_, service_cloud_comm::core::encode_command_ack(*msg), uplink_qos_);
+  }
+  void cloud_task_event_callback(const robot_msgs::msg::TaskEvent::SharedPtr msg) {
+    publish_mqtt(task_event_topic_, service_cloud_comm::core::encode_task_event(*msg), uplink_qos_);
+  }
+  void cloud_rfid_callback(const robot_msgs::msg::RfidInventory::SharedPtr msg) {
+    publish_mqtt(rfid_topic_, service_cloud_comm::core::encode_rfid_inventory(*msg), uplink_qos_);
+  }
+  void cloud_alarm_callback(const robot_msgs::msg::AlarmEvent::SharedPtr msg) {
+    publish_mqtt(alarm_notify_topic_, service_cloud_comm::core::encode_alarm_event(*msg), uplink_qos_);
+  }
+  void time_sync_req_callback(const robot_msgs::msg::TimeSyncRequest::SharedPtr msg) {
+    publish_mqtt(time_sync_req_topic_, service_cloud_comm::core::encode_time_sync_request(*msg), uplink_qos_);
+  }
+
+  // /cloud/state：service_state_mgr（Phase 2）的权威状态上报；收到后标记接管，
+  // 本桥停止本地拼装 state/report，避免双源冲突。
+  void cloud_state_callback(const robot_msgs::msg::CartState::SharedPtr msg) {
+    {
+      std::lock_guard<std::mutex> lk(state_mutex_);
+      last_cloud_state_stamp_ = this->now();
+    }
+    publish_mqtt(state_report_topic_, service_cloud_comm::core::encode_cart_state(*msg), uplink_qos_);
+  }
+
+  // OtaStatus -> ota/status（保持不变）
   void ota_status_callback(const robot_msgs::msg::OtaStatus::SharedPtr msg) {
     auto payload = service_cloud_comm::core::encode_ota_status(*msg);
     {
-      // 缓存最后一条 OTA 状态：安装完成时宿主 agent 会重启容器，
-      // 终态（progress=100 result=1）常常正好落在断连窗口里被丢掉。
-      // 重连成功后补发一次，PC 端才能看到 SUCCESS。
       std::lock_guard<std::mutex> lk(status_mutex_);
       last_status_ = payload;
       has_last_status_ = true;
     }
-    publish_mqtt(ota_status_topic_, payload);
+    publish_mqtt(ota_status_topic_, payload, 0);  // OTA 维持 QoS0，兼容既有验证
   }
 
   void bms_callback(const robot_msgs::msg::BatteryStatus::SharedPtr msg) { latest_bms_ = *msg; }
   void gps_callback(const robot_msgs::msg::GeoLocation::SharedPtr msg) { latest_gps_ = *msg; }
   void chassis_callback(const robot_msgs::msg::ChassisStatus::SharedPtr msg) { latest_chassis_ = *msg; }
 
-  void alarm_callback(const robot_msgs::msg::AlarmEvent::SharedPtr msg) {
-    json j;
-    j["device_id"] = device_id_;
-    j["type"] = "alarm";
-    j["alarm_id"] = msg->alarm_id;
-    j["module_id"] = msg->module_id;
-    j["level"] = msg->level;
-    j["code"] = msg->code;
-    j["status"] = msg->status;
-    j["message"] = msg->message;
-    j["timestamp"] = this->now().seconds();
-    publish_mqtt("cart/alarm", j);
-  }
-
+  // 过渡期 state/report：从原始传感器拼装；若 /cloud/state 近期有数据则跳过（交棒给 Phase 2）
   void periodic_report() {
-    if (latest_bms_.soc != 0 || latest_gps_.latitude != 0) {
-      json j;
-      j["device_id"] = device_id_;
-      j["type"] = "status";
-      j["soc"] = latest_bms_.soc;
-      j["voltage"] = latest_bms_.voltage;
-      j["charging"] = latest_bms_.is_charging;
-      j["lat"] = latest_gps_.latitude;
-      j["lon"] = latest_gps_.longitude;
-      j["speed"] = latest_gps_.speed_mps;
-      j["chassis"] = {
-        {"linear_x", latest_chassis_.linear_x},
-        {"angular_z", latest_chassis_.angular_z},
-        {"odometry_m", latest_chassis_.odometry_m},
-        {"mode", latest_chassis_.mode},
-        {"fault_code", latest_chassis_.fault_code},
-        {"online", latest_chassis_.online}
-      };
-      j["timestamp"] = this->now().seconds();
-      publish_mqtt("cart/status", j);
+    bool cloud_state_owns = false;
+    {
+      std::lock_guard<std::mutex> lk(state_mutex_);
+      cloud_state_owns = last_cloud_state_stamp_.nanoseconds() != 0 &&
+        (this->now() - last_cloud_state_stamp_).seconds() < 2.0 * report_interval_ms_ / 1000.0;
     }
+    if (cloud_state_owns) return;
 
-    // 本地 ROS 汇总上报（原 app_status_report 职责）
-    json local;
-    local["timestamp"] = this->now().seconds();
-    local["bms"] = {
-      {"soc", latest_bms_.soc},
-      {"voltage", latest_bms_.voltage},
-      {"charging", latest_bms_.is_charging},
-      {"health", latest_bms_.health}
-    };
-    local["gps"] = {
-      {"lat", latest_gps_.latitude},
-      {"lon", latest_gps_.longitude},
-      {"valid", latest_gps_.valid},
-      {"satellites", latest_gps_.satellites}
-    };
-    local["chassis"] = {
-      {"linear_x", latest_chassis_.linear_x},
-      {"angular_z", latest_chassis_.angular_z},
-      {"odometry_m", latest_chassis_.odometry_m},
-      {"mode", latest_chassis_.mode}
-    };
-    std_msgs::msg::String report_msg;
-    report_msg.data = local.dump();
-    pub_report_->publish(report_msg);
+    // 至少有 BMS 数据才上报（避免开机初期全 0 噪声）
+    if (latest_bms_.soc == 0 && !latest_gps_.valid) return;
+
+    robot_msgs::msg::CartState s;
+    s.header.msg_id = gen_msg_id();
+    s.header.timestamp_ms = now_ms();
+    s.header.protocol_version = "1.3";
+    s.header.cart_id = device_id_;
+    s.cart_id = device_id_;
+    s.system_state = robot_msgs::msg::CartState::STATE_IDLE;  // Phase 2 前桥侧只能报 IDLE
+    s.battery = latest_bms_;
+    s.location = latest_gps_;
+    s.chassis.online = latest_chassis_.online;
+    s.chassis.estop = false;
+    s.chassis.fault_code = latest_chassis_.fault_code;
+    // inventory / peripherals 留空：库存来源由各驱动/盘点节点在 Phase 2/3 填充
+    publish_mqtt(state_report_topic_, service_cloud_comm::core::encode_cart_state(s), uplink_qos_);
   }
 
-  void publish_mqtt(const std::string & topic, const json & j) {
+  void publish_mqtt(const std::string & topic, const json & j, int qos) {
     try {
       auto msg = mqtt::make_message(topic, j.dump());
-      msg->set_qos(0);   // QoS=0 最兼容 Windows Python broker (避免 PUBACK + route 时序 bug)
+      msg->set_qos(qos);
       mqtt_client_->publish(msg);
     } catch (const std::exception & e) {
-      // 断连期间 ota_app 会持续上报状态，每条都打日志会刷出上万行。
-      // 每次断连只打第一条，重连成功后复位。
       if (!publish_error_logged_.exchange(true)) {
         RCLCPP_ERROR(this->get_logger(),
                      "MQTT publish failed: %s（断连期间的后续同类错误不再重复打印）", e.what());
@@ -299,7 +431,7 @@ private:
     }
   }
 
-  // 重连后补发最后一条 OTA 状态：安装完成时的终态常常落在断连窗口里被丢掉
+  // 重连后补发最后一条 OTA 状态（保持不变）
   void resend_last_status() {
     json payload;
     {
@@ -308,36 +440,60 @@ private:
       payload = last_status_;
     }
     RCLCPP_INFO(this->get_logger(), "resend last OTA status after reconnect");
-    publish_mqtt(ota_status_topic_, payload);
+    publish_mqtt(ota_status_topic_, payload, 0);
   }
 
   std::shared_ptr<mqtt::async_client> mqtt_client_;
   std::unique_ptr<MqttCallbackHandler> callback_handler_;
-  // connect 互斥标志：必须是成员变量。曾被写成构造函数内的局部 std::atomic，
-  // 被 detached 线程的 lambda 以引用捕获，构造函数返回后栈帧销毁，
-  // 后台线程写它 == 写已释放栈内存 → subscribe 完成后约 100ms SIGSEGV。
   std::atomic<bool> connecting_{false};
-  // 缓存的最后一条 OTA 状态，用于重连后补发
   std::mutex status_mutex_;
   json last_status_;
   bool has_last_status_{false};
-  // 断连期间 publish 失败日志只打一次
   std::atomic<bool> publish_error_logged_{false};
+
   std::string device_id_;
-  std::string ota_app_topic_;
-  std::string ota_chassis_topic_;
-  std::string ota_status_topic_;
+  int report_interval_ms_{5000};
+  int downlink_qos_{1};
+  int motion_qos_{0};
+  int uplink_qos_{1};
+  std::atomic<uint64_t> msg_seq_{0};
+
+  std::string ota_app_topic_, ota_chassis_topic_, ota_status_topic_;
+  std::string order_topic_, cancel_topic_, query_topic_, motion_topic_;
+  std::string device_topic_, config_topic_, time_sync_resp_topic_;
+  std::string ack_topic_, task_event_topic_, state_report_topic_;
+  std::string rfid_topic_, alarm_notify_topic_, time_sync_req_topic_;
+
   rclcpp::Publisher<robot_msgs::msg::OtaCommand>::SharedPtr pub_ota_cmd_;
   rclcpp::Subscription<robot_msgs::msg::OtaStatus>::SharedPtr sub_ota_status_;
+
+  rclcpp::Publisher<robot_msgs::msg::OrderCommand>::SharedPtr pub_order_;
+  rclcpp::Publisher<robot_msgs::msg::OrderCancel>::SharedPtr pub_cancel_;
+  rclcpp::Publisher<robot_msgs::msg::TaskQuery>::SharedPtr pub_query_;
+  rclcpp::Publisher<robot_msgs::msg::MotionCommand>::SharedPtr pub_motion_;
+  rclcpp::Publisher<robot_msgs::msg::DeviceCommand>::SharedPtr pub_device_;
+  rclcpp::Publisher<robot_msgs::msg::ConfigUpdate>::SharedPtr pub_config_;
+  rclcpp::Publisher<robot_msgs::msg::TimeSyncResponse>::SharedPtr pub_time_resp_;
+
+  rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cloud_ack_;
+  rclcpp::Subscription<robot_msgs::msg::TaskEvent>::SharedPtr sub_cloud_task_event_;
+  rclcpp::Subscription<robot_msgs::msg::CartState>::SharedPtr sub_cloud_state_;
+  rclcpp::Subscription<robot_msgs::msg::RfidInventory>::SharedPtr sub_cloud_rfid_;
+  rclcpp::Subscription<robot_msgs::msg::AlarmEvent>::SharedPtr sub_cloud_alarm_;
+  rclcpp::Subscription<robot_msgs::msg::TimeSyncRequest>::SharedPtr sub_time_req_;
+
   rclcpp::Subscription<robot_msgs::msg::BatteryStatus>::SharedPtr sub_bms_;
   rclcpp::Subscription<robot_msgs::msg::GeoLocation>::SharedPtr sub_gps_;
-  rclcpp::Subscription<robot_msgs::msg::AlarmEvent>::SharedPtr sub_alarm_;
   rclcpp::Subscription<robot_msgs::msg::ChassisStatus>::SharedPtr sub_chassis_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_report_;
+  rclcpp::Subscription<robot_msgs::msg::AlarmEvent>::SharedPtr sub_alarm_legacy_;
   rclcpp::TimerBase::SharedPtr timer_;
+
   robot_msgs::msg::BatteryStatus latest_bms_;
   robot_msgs::msg::GeoLocation latest_gps_;
   robot_msgs::msg::ChassisStatus latest_chassis_;
+
+  std::mutex state_mutex_;
+  rclcpp::Time last_cloud_state_stamp_{0, 0};  // 默认 RCL_ROS_TIME
 };
 
 int main(int argc, char ** argv) {
