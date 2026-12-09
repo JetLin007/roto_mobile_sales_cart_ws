@@ -22,6 +22,8 @@
 #include "robot_msgs/msg/cancel_result.hpp"
 #include "robot_msgs/msg/cart_state.hpp"
 #include "robot_msgs/msg/command_ack.hpp"
+#include "robot_msgs/msg/local_order_cancel.hpp"
+#include "robot_msgs/msg/local_order_start.hpp"
 #include "robot_msgs/msg/order_cancel.hpp"
 #include "robot_msgs/msg/order_command.hpp"
 #include "robot_msgs/msg/task_event.hpp"
@@ -36,6 +38,8 @@
 #include <vector>
 
 using robot_msgs::msg::CommandAck;
+using robot_msgs::msg::LocalOrderCancel;
+using robot_msgs::msg::LocalOrderStart;
 using robot_msgs::msg::OrderCancel;
 using robot_msgs::msg::OrderCommand;
 using robot_msgs::msg::TaskEvent;
@@ -67,6 +71,17 @@ class OrderTaskNode : public rclcpp::Node {
     sub_query_ = this->create_subscription<TaskQuery>(
         "/task/query", 10,
         std::bind(&OrderTaskNode::on_query, this, std::placeholders::_1));
+    // 本地 Kiosk UI 意图（协议 v1.3 §3.2.3/§3.2.4，来自 service_local_comm 内网桥）：
+    //   local/order/start  = 用户进入点单界面 → 切 ORDERING（互斥拦截云端单/运动/OTA）
+    //   local/order/cancel = 用户退出/取消 UI → 若无活动任务则回 IDLE
+    // 注意：已支付的本地订单由 APK 调云端，再由云端 cmd/order 下发（同一条主链路），
+    //       这两个 topic 只是"意图信号"，不携带 actions。
+    sub_local_start_ = this->create_subscription<LocalOrderStart>(
+        "/local/order/start", 10,
+        std::bind(&OrderTaskNode::on_local_start, this, std::placeholders::_1));
+    sub_local_cancel_ = this->create_subscription<LocalOrderCancel>(
+        "/local/order/cancel", 10,
+        std::bind(&OrderTaskNode::on_local_cancel, this, std::placeholders::_1));
 
     // ---- 服务客户端 ----
     cli_get_ = this->create_client<StateGet>("/state/get");
@@ -189,14 +204,22 @@ class OrderTaskNode : public rclcpp::Node {
     publish_ack(ack_id, "cmd/order", CommandAck::ACK_RECEIVED, {},
                 CommandAck::QR_NONE, true, cmd->task_id);
 
-    // 2) 状态门禁：仅 IDLE 允许接单（架构 §6.6 禁止操作表）
+    // 2) 状态门禁：IDLE 或 ORDERING 允许接单 → MAKING（架构 §6.6）
+    //    - IDLE：云端直接下单（无本地会话）
+    //    - ORDERING：本地用户已进入点单界面（local/order/start 触发），
+    //      其支付成功后的 cmd/order 在此被接受并切 MAKING，即"支付成功→MAKING"。
+    //    其余态（INIT/MAKING/REMOTE_DRIVE/OTA/FAULT）禁止接单 → BUSY 可重试。
+    //    "ORDERING 禁止接新单"由 state_mgr 保证：ORDERING 只能从 IDLE 进入，
+    //    无法并行开启第二个本地会话；这里放行的是当前会话的支付订单。
     uint8_t st = 0;
-    if (!get_state(st) || st != robot_msgs::msg::CartState::STATE_IDLE) {
+    if (!get_state(st) ||
+        (st != robot_msgs::msg::CartState::STATE_IDLE &&
+         st != robot_msgs::msg::CartState::STATE_ORDERING)) {
       publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
                   CommandAck::QR_NONE, true, cmd->task_id, "BUSY");
       publish_event(cmd->task_id, "");  // 账本仍为 QUEUED，云端可重试
       RCLCPP_WARN(this->get_logger(),
-                  "task %s rejected: not IDLE (state=%d), BUSY retryable",
+                  "task %s rejected: not IDLE/ORDERING (state=%d), BUSY retryable",
                   cmd->task_id.c_str(), st);
       return;
     }
@@ -278,6 +301,52 @@ class OrderTaskNode : public rclcpp::Node {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 本地 UI 意图：开始点单（local/order/start → 架构 §6.6 "用户开始下单"）
+  //   仅 IDLE 可进入 ORDERING；state_mgr 裁决互斥（非 IDLE 会被拒绝）。
+  //   进入 ORDERING 后，§6.6 禁止操作表会拦截云端接单/运动/OTA，直到
+  //   支付成功（cmd/order → MAKING）或用户退出（local/order/cancel → IDLE）。
+  // -------------------------------------------------------------------------
+  void on_local_start(const LocalOrderStart::SharedPtr msg) {
+    if (!set_state(robot_msgs::msg::CartState::STATE_ORDERING,
+                   "本地点单会话 " + msg->session_id)) {
+      RCLCPP_WARN(this->get_logger(),
+                  "local/order/start (session=%s) rejected: 当前状态不允许进入点单",
+                  msg->session_id.c_str());
+    } else {
+      RCLCPP_INFO(this->get_logger(), "local ordering session %s started -> ORDERING",
+                  msg->session_id.c_str());
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 本地 UI 意图：取消/退出点单（local/order/cancel → 架构 §6.6 "用户放弃/超时"）
+  //   协议 §3.2.4：已支付订单的取消走云端 cmd/cancel，这里只处理"纯 UI 退出"：
+  //   仅当当前是 ORDERING 时回 IDLE。ORDERING 态下账本必为空（cmd/order 一旦被
+  //   受理就立即切 MAKING），故无需查账本；若已在 MAKING 等态，忽略此意图，
+  //   任务生命周期继续，真实取消等云端 cmd/cancel。
+  // -------------------------------------------------------------------------
+  void on_local_cancel(const LocalOrderCancel::SharedPtr msg) {
+    uint8_t st = 0;
+    if (!get_state(st)) return;
+    if (st != robot_msgs::msg::CartState::STATE_ORDERING) {
+      // 非 ORDERING（如 MAKING/IDLE）：UI 退出意图不改变业务状态
+      RCLCPP_INFO(this->get_logger(),
+                  "local/order/cancel (session=%s) ignored: state=%d (not ORDERING)",
+                  msg->session_id.c_str(), st);
+      return;
+    }
+    if (!set_state(robot_msgs::msg::CartState::STATE_IDLE,
+                   "退出本地点单会话 " + msg->session_id)) {
+      RCLCPP_WARN(this->get_logger(),
+                  "local/order/cancel (session=%s): /state/set(IDLE) 被拒绝",
+                  msg->session_id.c_str());
+    } else {
+      RCLCPP_INFO(this->get_logger(), "local ordering session %s cancelled -> IDLE",
+                  msg->session_id.c_str());
+    }
+  }
+
   // 执行器时间驱动
   void executor_tick() { executor_->tick(now_ms()); }
 
@@ -292,6 +361,8 @@ class OrderTaskNode : public rclcpp::Node {
   rclcpp::Subscription<OrderCommand>::SharedPtr sub_order_;
   rclcpp::Subscription<OrderCancel>::SharedPtr sub_cancel_;
   rclcpp::Subscription<TaskQuery>::SharedPtr sub_query_;
+  rclcpp::Subscription<LocalOrderStart>::SharedPtr sub_local_start_;
+  rclcpp::Subscription<LocalOrderCancel>::SharedPtr sub_local_cancel_;
   rclcpp::Client<StateGet>::SharedPtr cli_get_;
   rclcpp::Client<StateSet>::SharedPtr cli_set_;
   rclcpp::TimerBase::SharedPtr exec_timer_;
