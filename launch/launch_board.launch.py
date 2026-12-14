@@ -44,6 +44,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
                               description='底盘 STM32 所在的 RS485 串口（udev 别名 cart_485_port0~15）'),
+        DeclareLaunchArgument('remote_serial_port', default_value='/dev/ttyCH9344USB5',
+                              description='Q1200 2.4G 遥控器 RS485 串口（经 STM32 透传）'),
+        DeclareLaunchArgument('remote_output_topic', default_value='/remote/cmd',
+                              description='遥控指令输出话题：默认 /remote/cmd 供指令仲裁消费；'
+                                          '台架单设备验证可设 /cmd_vel 直通底盘（此时勿同时运行其他 /cmd_vel 发布者）'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
@@ -52,6 +57,14 @@ def generate_launch_description():
         Node(package='driver_chassis_rs485', executable='driver_chassis_hw', name='driver_chassis',
              parameters=[{
                  'serial_port': LaunchConfiguration('chassis_serial_port'),
+                 'cart_id': 'cart-0000001',
+             }]),
+        # 2.4G 遥控驱动：读 Q1200 → 映射 → 发布 CmdVel(source=SRC_RC)
+        # 架构 v1.2 §6.2：遥控优先级最高，安全联锁（急停/通讯丢失/心跳失速→停车）在节点内完成
+        Node(package='driver_remote_24g', executable='driver_remote_hw', name='driver_remote',
+             parameters=[{
+                 'serial_port': LaunchConfiguration('remote_serial_port'),
+                 'output_topic': LaunchConfiguration('remote_output_topic'),
                  'cart_id': 'cart-0000001',
              }]),
 
