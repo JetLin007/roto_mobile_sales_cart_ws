@@ -70,6 +70,4 @@ def generate_launch_description():
         Node(package='service_ota_app', executable='app_ota_manager_node',
              name='app_ota_manager',
              parameters=ota_params),
-
-        Node(package='app_remote_video', executable='app_remote_video_node', name='app_remote_video'),
     ])

@@ -25,7 +25,6 @@ def generate_launch_description():
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task'),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
         Node(package='service_ota_app', executable='app_ota_manager_node', name='service_ota_app'),
-        Node(package='app_remote_video', executable='app_remote_video_node', name='app_remote_video'),
         # Service layer
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud', name='service_cloud_comm'),
     ])
