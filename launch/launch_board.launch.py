@@ -42,11 +42,18 @@ def generate_launch_description():
     }
 
     return LaunchDescription([
+        DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
+                              description='底盘 STM32 所在的 RS485 串口（udev 别名 cart_485_port0~15）'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
         Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio'),
         Node(package='driver_camera', executable='driver_camera_hw', name='driver_camera'),
+        Node(package='driver_chassis_rs485', executable='driver_chassis_hw', name='driver_chassis',
+             parameters=[{
+                 'serial_port': LaunchConfiguration('chassis_serial_port'),
+                 'cart_id': 'cart-0000001',
+             }]),
 
         # ---- Service 层 ----
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',

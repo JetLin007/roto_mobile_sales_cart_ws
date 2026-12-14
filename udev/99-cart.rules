@@ -1,0 +1,59 @@
+# ================================================================
+# roto_mobile_sales_cart — udev 串口设备固定别名
+# RK3588 专用，避免 ttyUSB0/1 这类会漂移的内核编号
+#
+# 当前硬件 (2026-12-14)：
+#   CH9344 Hub A → usb3/3-1/3-1.4  → ttyCH9344USB0 ~ 7   (485 × 8)
+#   CH9344 Hub B → usb1/1-1/1-1    → ttyCH9344USB8 ~ 15  (485 × 8)
+#   咖啡机 TTL   → VID=1a86 PID=7523  → ttyUSB* (USB-TTL)
+#   原生 UART    → ttyS0/S3/S7/S8  (RK3588 SoC)
+#
+# 生效：
+#   sudo cp udev/99-cart.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#   ls -la /dev/cart_*
+# ================================================================
+
+# ----------------------------------------------------------------
+# CH9344 Hub A — USB3 路径 3-1.4 (8 路 485)
+# 两片 CH9344 共享 VID=1a86 PID=55d9，无独立 serial
+# 只能用 KERNEL== 前缀 + VID/PID 双保险稳定匹配
+# TODO_REMAP_AFTER_VERIFY: 单设备验证后改成 cart_485_chassis / cart_485_bms / ...
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB0",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port0",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB1",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port1",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB2",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port2",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB3",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port3",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB4",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port4",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB5",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port5",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB6",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port6",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB7",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port7",  GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# CH9344 Hub B — USB1 路径 1-1/1-1 (8 路 485)
+# 内核编号 8~15，和 Hub A 物理隔离
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB8",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port8",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB9",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port9",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB10", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port10", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB11", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port11", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB12", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port12", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB13", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port13", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB14", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port14", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB15", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port15", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# 咖啡机 USB-TTL (VID=1a86 PID=7523 — WCH CH340/CH9102)
+# PID=7523 ≠ CH9344 的 55d9，直接靠 PID 精确匹配
+# %n 让多台同型号自动绑 cart_ttl_coffee0 / cart_ttl_coffee1 / ...
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="cart_ttl_coffee%n", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# RK3588 原生 UART — 给 GPS/RTK/超声波预留
+# 注释留着，下次插上能直接用
+# ----------------------------------------------------------------
+# SUBSYSTEM=="tty", KERNEL=="ttyS0", SYMLINK+="cart_uart0", GROUP="dialout", MODE:="0660"
+# SUBSYSTEM=="tty", KERNEL=="ttyS3", SYMLINK+="cart_uart3", GROUP="dialout", MODE:="0660"
+# SUBSYSTEM=="tty", KERNEL=="ttyS7", SYMLINK+="cart_uart7", GROUP="dialout", MODE:="0660"
+# SUBSYSTEM=="tty", KERNEL=="ttyS8", SYMLINK+="cart_uart8", GROUP="dialout", MODE:="0660"
