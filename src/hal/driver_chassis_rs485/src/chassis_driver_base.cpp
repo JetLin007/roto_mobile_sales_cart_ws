@@ -104,7 +104,7 @@ int64_t ChassisDriverBase::now_ms() const {
   return this->now().nanoseconds() / 1'000'000;
 }
 
-uint64_t ChassisDriverBase::gen_msg_id() { return ++msg_seq_; }
+std::string ChassisDriverBase::gen_msg_id() { return std::to_string(++msg_seq_); }
 
 // ---------------------------------------------------------------------------
 // 回调

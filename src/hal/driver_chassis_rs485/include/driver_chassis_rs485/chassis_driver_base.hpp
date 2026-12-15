@@ -75,7 +75,7 @@ class ChassisDriverBase : public rclcpp::Node {
   void publish_status(const ChassisFeedback &fb, int64_t now);
   void publish_mode(int64_t now);
   void publish_io_status(int64_t now);
-  uint64_t gen_msg_id();
+  std::string gen_msg_id();
 
   // 参数
   std::string cart_id_;

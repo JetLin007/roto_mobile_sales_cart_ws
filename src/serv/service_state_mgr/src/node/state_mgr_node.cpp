@@ -16,6 +16,7 @@
 // =============================================================================
 #include "rclcpp/rclcpp.hpp"
 #include "service_state_mgr/core/state_machine.hpp"
+#include "service_state_mgr/core/motion_arbiter.hpp"
 
 #include "robot_msgs/msg/alarm_event.hpp"
 #include "robot_msgs/msg/battery_status.hpp"
@@ -113,6 +114,12 @@ class StateMgrNode : public rclcpp::Node {
     sub_motion_ = this->create_subscription<MotionCommand>(
         "/motion/command", 10,
         std::bind(&StateMgrNode::motion_callback, this, std::placeholders::_1));
+    // 2.4G 遥控指令（SRC_RC，仲裁最高优先级）：须与 driver_remote 的 output_topic 一致
+    this->declare_parameter("remote_cmd_topic", "/remote/cmd");
+    const std::string remote_topic = this->get_parameter("remote_cmd_topic").as_string();
+    sub_remote_ = this->create_subscription<CmdVel>(
+        remote_topic, 10,
+        std::bind(&StateMgrNode::remote_callback, this, std::placeholders::_1));
 
     // ---- 服务 ----
     srv_get_ = this->create_service<StateGet>(
@@ -134,6 +141,10 @@ class StateMgrNode : public rclcpp::Node {
     watchdog_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(500),
         std::bind(&StateMgrNode::watchdog_tick, this));
+    // 50Hz 运动仲裁输出：RC/CLOUD/LOCAL 按优先级合并 → /cmd_vel（底盘唯一运动入口）
+    arbitrate_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(20),
+        std::bind(&StateMgrNode::arbitrate_tick, this));
 
     RCLCPP_INFO(this->get_logger(),
                 "state_mgr started: cart_id=%s, publish=%dms, hb_timeout=%ldms, self_check=%ldms",
@@ -222,25 +233,74 @@ class StateMgrNode : public rclcpp::Node {
     }
   }
 
-  // 远控运动仲裁转发（协议 2.2.4 cmd/motion）：仅当 core 放行（REMOTE_DRIVE +
-  // 会话匹配 + seq 单调递增 + 未过期）才透传为 /cmd_vel；否则丢弃。放行帧的
-  // expire_at_ms / seq 同时透传，由底盘驱动再做一次兜底。
+  // 远控运动指令（协议 2.2.4 cmd/motion）：先过 core 门禁（REMOTE_DRIVE +
+  // 会话匹配 + seq 单调递增 + 未过期），放行后喂给 arbiter 统一按优先级仲裁。
+  // 不再直接 publish /cmd_vel，统一由 arbitrate_tick 50Hz 输出。
   void motion_callback(const MotionCommand::SharedPtr msg) {
+    const int64_t now = now_ms();
     if (!core_.admit_motion(msg->control_session_id, msg->seq,
-                            msg->expire_at_ms, now_ms())) {
+                            msg->expire_at_ms, now)) {
       return;  // 丢弃：状态外 / 非授权会话 / 乱序回退 / 过期帧
     }
-    CmdVel c;
-    c.header = msg->header;            // ProtocolHeader 透传（msg_id/timestamp/cart_id/ver）
-    c.linear_x = msg->linear_x;
-    c.linear_y = 0.0f;                 // 差速底盘横移恒为 0
-    c.angular_z = msg->angular_z;
-    c.enable = msg->enable;
-    c.source = CmdVel::SRC_CLOUD;
-    c.control_session_id = msg->control_session_id;
-    c.seq = msg->seq;
-    c.expire_at_ms = msg->expire_at_ms;
-    pub_cmd_vel_->publish(c);
+    core::MotionArbiter::Frame f;
+    f.source = core::MotionArbiter::SRC_CLOUD;
+    f.linear_x = msg->linear_x;
+    f.linear_y = 0.0f;                 // 差速底盘横移恒为 0
+    f.angular_z = msg->angular_z;
+    f.enable = msg->enable;
+    f.seq = msg->seq;
+    f.expire_at_ms = msg->expire_at_ms;
+    f.control_session_id = msg->control_session_id;
+    f.msg_id = msg->header.msg_id;
+    f.timestamp_ms = msg->header.timestamp_ms;
+    f.protocol_version = msg->header.protocol_version;
+    f.cart_id = msg->header.cart_id;
+    arbiter_.feed(f);
+  }
+
+  // 2.4G 遥控指令（SRC_RC，仲裁最高优先级，任何状态可用）：直接喂 arbiter，
+  // 不做状态门禁——遥控是人工安全兜底，优先级高于云端会话。driver_remote
+  // 已在帧内自带安全联锁（信号丢失/急停 → enable=false），arbiter 透传即可。
+  void remote_callback(const CmdVel::SharedPtr msg) {
+    core::MotionArbiter::Frame f;
+    f.source = core::MotionArbiter::SRC_RC;
+    f.linear_x = msg->linear_x;
+    f.linear_y = msg->linear_y;
+    f.angular_z = msg->angular_z;
+    f.enable = msg->enable;
+    f.seq = msg->seq;
+    f.expire_at_ms = msg->expire_at_ms;
+    f.control_session_id = msg->control_session_id;
+    f.msg_id = msg->header.msg_id;
+    f.timestamp_ms = msg->header.timestamp_ms;
+    f.protocol_version = msg->header.protocol_version;
+    f.cart_id = msg->header.cart_id;
+    arbiter_.feed(f);
+  }
+
+  // 50Hz 仲裁输出：选最高优先级且未过期的来源帧透传 /cmd_vel；无有效帧则
+  // 发停车兜底（确保底盘不会持续执行最后一帧指令）。
+  void arbitrate_tick() {
+    const int64_t now = now_ms();
+    core::MotionArbiter::Frame f;
+    if (arbiter_.select(now, f)) {
+      CmdVel c;
+      c.header.msg_id = f.msg_id;
+      c.header.timestamp_ms = f.timestamp_ms;
+      c.header.protocol_version = f.protocol_version.empty() ? "1.3" : f.protocol_version;
+      c.header.cart_id = f.cart_id.empty() ? cart_id_ : f.cart_id;
+      c.linear_x = f.linear_x;
+      c.linear_y = f.linear_y;
+      c.angular_z = f.angular_z;
+      c.enable = f.enable;
+      c.source = f.source;
+      c.control_session_id = f.control_session_id;
+      c.seq = f.seq;
+      c.expire_at_ms = f.expire_at_ms;
+      pub_cmd_vel_->publish(c);
+    } else {
+      publish_cmd_stop();
+    }
   }
 
   // 下发全零 /cmd_vel：会话结束/看门狗过期时立即停车，避免最后一帧指令持续执行
@@ -373,6 +433,7 @@ class StateMgrNode : public rclcpp::Node {
 
   // ---- 核心（纯逻辑，内部已加锁）----
   core::StateMachine core_;
+  core::MotionArbiter arbiter_;  // 多源运动指令优先级仲裁（RC>CLOUD>LOCAL）
 
   // ---- 参数 ----
   std::string cart_id_;
@@ -401,11 +462,13 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<AlarmEvent>::SharedPtr sub_alarm_;
   rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_cmd_;
   rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
+  rclcpp::Subscription<CmdVel>::SharedPtr sub_remote_;
   rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_vel_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
+  rclcpp::TimerBase::SharedPtr arbitrate_timer_;
 };
 
 int main(int argc, char ** argv) {

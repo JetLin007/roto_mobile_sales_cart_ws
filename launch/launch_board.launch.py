@@ -48,8 +48,10 @@ def generate_launch_description():
                               description='Q1200 2.4G 遥控器 RS485 串口（udev 稳定别名，经 STM32 透传；'
                                           'cart_485_port0=底盘，port1=遥控器）'),
         DeclareLaunchArgument('remote_output_topic', default_value='/remote/cmd',
-                              description='遥控指令输出话题：默认 /remote/cmd 供指令仲裁消费；'
-                                          '台架单设备验证可设 /cmd_vel 直通底盘（此时勿同时运行其他 /cmd_vel 发布者）'),
+                              description='遥控指令输出话题：默认 /remote/cmd 由 state_mgr 指令仲裁消费，'
+                                          '仲裁后统一输出 /cmd_vel 给底盘。勿设为 /cmd_vel——会与 state_mgr '
+                                          '形成双发布者冲突。仅在单独跑 driver_remote 做协议联调（不启动 state_mgr）'
+                                          '时才用 /cmd_vel 直通。'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
@@ -70,6 +72,10 @@ def generate_launch_description():
              }]),
 
         # ---- Service 层 ----
+        # state_mgr：整车状态机 + 指令仲裁（/remote/cmd RC > /motion/command CLOUD
+        # 按优先级合并 → /cmd_vel），是底盘唯一运动入口（架构 v1.2 §6.2 / §6.6）
+        Node(package='service_state_mgr', executable='state_mgr_node', name='state_mgr',
+             parameters=[{'cart_id': 'cart-0000001'}]),
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
              name='service_cloud_comm',
              parameters=[bridge_default]),

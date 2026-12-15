@@ -16,6 +16,7 @@ include_directories(include)
 # 整车状态机节点：core 纯逻辑 + node ROS 壳
 add_executable(state_mgr_node
   src/core/state_machine.cpp
+  src/core/motion_arbiter.cpp
   src/node/state_mgr_node.cpp
 )
 ament_target_dependencies(state_mgr_node rclcpp robot_msgs)
@@ -37,6 +38,12 @@ if(BUILD_TESTING)
     src/core/state_machine.cpp
   )
   ament_target_dependencies(test_state_machine robot_msgs)
+  # 运动仲裁器契约单测（L1 回归：优先级 / 过期 / 多源覆盖）
+  ament_add_gtest(test_motion_arbiter
+    test/test_motion_arbiter.cpp
+    src/core/motion_arbiter.cpp
+  )
+  ament_target_dependencies(test_motion_arbiter robot_msgs)
 endif()
 
 ament_package()
