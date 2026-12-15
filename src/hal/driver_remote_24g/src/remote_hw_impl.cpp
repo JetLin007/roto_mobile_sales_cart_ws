@@ -60,8 +60,12 @@ class RemoteDriverHw : public RemoteDriverBase {
     serial_port_ = this->get_parameter("serial_port").as_string();
     baudrate_ = static_cast<uint32_t>(this->get_parameter("baudrate").as_int());
     slave_ = static_cast<uint8_t>(this->get_parameter("slave_id").as_int());
-    this->declare_parameter("response_timeout_ms", 50);  // 9600 波特给足余量
+    this->declare_parameter("response_timeout_ms", 1000);  // 对齐 Python 版 1.0s
     timeout_ms_ = this->get_parameter("response_timeout_ms").as_int();
+    this->declare_parameter("frame_interval_ms", 100);      // 对齐 Python frame_interval=0.1s
+    frame_interval_ms_ = this->get_parameter("frame_interval_ms").as_int();
+    this->declare_parameter("retries", 2);                  // 对齐 Python retries=2
+    retries_ = this->get_parameter("retries").as_int();
     RCLCPP_INFO(this->get_logger(),
                 "remote_driver_hw: port=%s baud=%u slave=0x%02X timeout=%dms",
                 serial_port_.c_str(), baudrate_, slave_, timeout_ms_);
@@ -79,17 +83,28 @@ class RemoteDriverHw : public RemoteDriverBase {
 
   bool hw_read_remote(uint16_t words[4]) override {
     if (fd_ < 0) return false;
-    ModbusResponse resp;
-    if (!transaction(build_read_holding(slave_, reg::WORD1, READ_REG_COUNT),
-                     FC_READ_HOLDING, resp) ||
-        resp.registers.size() < 3) {
-      return false;
+    // frame interval 节流（对齐 Python frame_interval=0.1s）
+    const int64_t now = now_ms_mono();
+    const int64_t since_last = now - last_tx_ms_;
+    if (since_last < frame_interval_ms_) {
+      usleep(static_cast<useconds_t>((frame_interval_ms_ - since_last) * 1000));
     }
-    words[0] = resp.registers[0];
-    words[1] = resp.registers[1];
-    words[2] = resp.registers[2];
-    words[3] = (resp.registers.size() >= 4) ? resp.registers[3] : 0;
-    return true;
+
+    auto req = build_read_holding(slave_, reg::WORD1, READ_REG_COUNT);
+    ModbusResponse resp;
+    for (int attempt = 0; attempt <= retries_; ++attempt) {
+      const int64_t tx_ts = now_ms_mono();
+      if (transaction(req, FC_READ_HOLDING, resp) && resp.registers.size() >= 3) {
+        last_tx_ms_ = tx_ts;
+        words[0] = resp.registers[0];
+        words[1] = resp.registers[1];
+        words[2] = resp.registers[2];
+        words[3] = (resp.registers.size() >= 4) ? resp.registers[3] : 0;
+        return true;
+      }
+      if (attempt < retries_) usleep(200'000);  // Python retry_delay=0.2s
+    }
+    return false;
   }
 
  private:
@@ -130,6 +145,11 @@ class RemoteDriverHw : public RemoteDriverBase {
       close_serial();
       return false;
     }
+    // 关闭 DTR/RTS（对齐 Python dtr=False, rts=False），避免 RS485 方向干扰
+#ifdef TIOCMBIC
+    int mask = TIOCM_DTR | TIOCM_RTS;
+    ::ioctl(fd_, TIOCMBIC, &mask);
+#endif
     tcflush(fd_, TCIOFLUSH);
     RCLCPP_INFO(this->get_logger(), "serial opened: %s @ %u",
                 serial_port_.c_str(), baudrate_);
@@ -214,8 +234,11 @@ class RemoteDriverHw : public RemoteDriverBase {
 
   uint32_t baudrate_ = DEFAULT_BAUDRATE;
   uint8_t slave_ = DEFAULT_SLAVE;
-  int timeout_ms_ = 50;
+  int timeout_ms_ = 1000;
+  int frame_interval_ms_ = 100;
+  int retries_ = 2;
   int fd_ = -1;
+  int64_t last_tx_ms_ = 0;
   int64_t last_err_log_ms_ = 0;
 };
 

@@ -44,8 +44,9 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
                               description='底盘 STM32 所在的 RS485 串口（udev 别名 cart_485_port0~15）'),
-        DeclareLaunchArgument('remote_serial_port', default_value='/dev/ttyCH9344USB5',
-                              description='Q1200 2.4G 遥控器 RS485 串口（经 STM32 透传）'),
+        DeclareLaunchArgument('remote_serial_port', default_value='/dev/cart_485_port1',
+                              description='Q1200 2.4G 遥控器 RS485 串口（udev 稳定别名，经 STM32 透传；'
+                                          'cart_485_port0=底盘，port1=遥控器）'),
         DeclareLaunchArgument('remote_output_topic', default_value='/remote/cmd',
                               description='遥控指令输出话题：默认 /remote/cmd 供指令仲裁消费；'
                                           '台架单设备验证可设 /cmd_vel 直通底盘（此时勿同时运行其他 /cmd_vel 发布者）'),

@@ -48,7 +48,7 @@ class RemoteDriverBase : public rclcpp::Node {
   void publish_cmd(const RemoteController::Decision &d, int64_t now_ms);
 
   int64_t now_ms() const { return this->now().nanoseconds() / 1'000'000; }
-  uint64_t gen_msg_id() { return ++msg_seq_; }
+  std::string gen_msg_id() { return std::to_string(++msg_seq_); }
 
   // ---- 参数 ----
   std::string serial_port_;
