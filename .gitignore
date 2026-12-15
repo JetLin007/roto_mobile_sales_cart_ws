@@ -9,3 +9,7 @@ log/
 # 系统/编辑器临时文件
 *.swp
 .DS_Store
+
+# Python 字节码缓存（可重新生成，不入库）
+__pycache__/
+*.pyc
