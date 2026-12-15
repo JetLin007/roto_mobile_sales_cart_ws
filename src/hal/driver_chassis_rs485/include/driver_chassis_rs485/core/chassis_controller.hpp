@@ -95,6 +95,7 @@ class ChassisController {
 
   // 反馈在线
   int64_t last_feedback_ms_ = -1;
+  int64_t first_fail_ms_ = -1;  // 从未成功过时的首次失败时间戳（启动宽限）
   uint32_t heartbeat_ = 0;
 
   // 故障

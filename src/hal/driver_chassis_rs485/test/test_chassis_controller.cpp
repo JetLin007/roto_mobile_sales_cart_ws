@@ -138,6 +138,43 @@ TEST(ChassisController, FeedbackTimeoutGoesFaultAndKeepsEstopping) {
   EXPECT_EQ(c.tick(1600).action, ChassisController::Action::ESTOP);
 }
 
+// 启动期从未成功过：失败给真实 offline_timeout 宽限，不立即锁存 FAULT。
+// （修复前第一次失败就 FAULT，导致启动期一次读抖动永久锁死、电机不转）
+TEST(ChassisController, StartupGraceAvoidsInstantFault) {
+  ChassisController c(make_cfg());
+  c.mark_feedback_fail(1000);
+  EXPECT_EQ(c.mode(), ChassisMode::NORMAL);
+  c.mark_feedback_fail(1400);  // 距首次失败 400ms < 500
+  EXPECT_EQ(c.mode(), ChassisMode::NORMAL);
+  c.mark_feedback_fail(1500);  // ==500，不触发（>500 才触发）
+  EXPECT_EQ(c.mode(), ChassisMode::NORMAL);
+  c.mark_feedback_fail(1501);  // 501ms > 500 → FAULT
+  EXPECT_EQ(c.mode(), ChassisMode::FAULT);
+  EXPECT_EQ(c.fault_code(), 0x0101u);
+}
+
+// 反馈恢复：仅反馈离线(0x0101)故障自动回 NORMAL，且清看门狗不窜车。
+TEST(ChassisController, FeedbackOkAutoRecoversOfflineFault) {
+  ChassisController c(make_cfg());
+  c.mark_feedback_ok(1000);
+  c.mark_feedback_fail(1600);  // → FAULT 0x0101
+  ASSERT_EQ(c.mode(), ChassisMode::FAULT);
+  c.mark_feedback_ok(1601);    // 反馈恢复 → 自动回 NORMAL
+  EXPECT_EQ(c.mode(), ChassisMode::NORMAL);
+  EXPECT_EQ(c.fault_code(), 0u);
+  EXPECT_EQ(c.tick(1601).action, ChassisController::Action::ESTOP);  // 无指令不窜车
+}
+
+// 硬件类故障（非 0x0101）不因反馈恢复而自动清除，需人工复位。
+TEST(ChassisController, NonOfflineFaultNotAutoRecovered) {
+  ChassisController c(make_cfg());
+  c.mark_fault(0x9999, "hw fault");
+  ASSERT_EQ(c.mode(), ChassisMode::FAULT);
+  c.mark_feedback_ok(1000);
+  EXPECT_EQ(c.mode(), ChassisMode::FAULT);
+  EXPECT_EQ(c.fault_code(), 0x9999u);
+}
+
 TEST(ChassisController, ForceExitResetsFaultToNormal) {
   ChassisController c(make_cfg());
   c.mark_fault(0x0101, "offline");

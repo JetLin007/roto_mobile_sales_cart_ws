@@ -12,10 +12,10 @@
 //   raw 模式（c_iflag/c_oflag/c_lflag = 0），c_cflag = CLOCAL|CREAD|CS8，
 //   VMIN=0 VTIME=0（非阻塞读，靠 poll 等超时），O_NONBLOCK 打开。
 //
-// 注意（CMD_APPLY 假设）：寄存器图里 0x0002=1 为 CMD_APPLY，但 modbus_ctrl.py
-// 的实测写速度序列是「FC10 写 2 寄存器」即应用目标速度，未单独写 CMD_APPLY；
-// 急停则单独写 0x0002=2。若 RK3588 实车发现写速度后底盘不动，需在
-// hw_write_velocity 末尾追加一次 FC06 写 0x0002=CMD_APPLY（见下方注释标记）。
+// 注意（CMD_APPLY 已排除）：modbus_ctrl.py 实测写速度序列仅「FC10 写 2 寄存器」
+// 即应用目标速度，无需单独写 CMD_APPLY(0x0002=1)。实车电机不转的根因不是缺
+// CMD_APPLY，而是 transaction 不抗 STM32 调试垃圾（详见 find_frame 注释）+
+// 控制器反馈失败立即锁存 FAULT 不恢复（详见 chassis_controller.cpp）。
 // =============================================================================
 
 #include "driver_chassis_rs485/chassis_driver_base.hpp"
@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
+#include <algorithm>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,6 +63,40 @@ speed_t baud_to_speed(uint32_t baud) {
   }
 }
 
+// 在接收缓冲区中定位第一个合法 Modbus 帧：跳过前导垃圾字节，
+// 按声明长度 + CRC16 校验，返回帧偏移（找不到返回 -1，*frame_len 输出帧长）。
+//
+// 为什么需要扫描：底盘 STM32 在收到写指令后会在同一条 UART 上喷非 Modbus 的调试
+// 字节（实测抓到 0xA5 同步字、FreeRTOS 任务名 "defaultTask" 等），混在响应前面
+// 导致缓冲区帧首错位。原实现假设 buf[0] 就是帧头 → SLAVE_MISMATCH(err=2)/BAD_CRC，
+// 连续失败 500ms 即锁存 FAULT 永不恢复，电机不转。扫描定位可跳过这些垃圾。
+int find_frame(const std::vector<uint8_t> &buf, uint8_t sl, uint8_t fc, int *frame_len) {
+  for (std::size_t i = 0; i + 2 < buf.size(); ++i) {
+    if (buf[i] != sl) continue;
+    const uint8_t f = buf[i + 1];
+    if ((f & 0x7F) != fc) continue;
+    int total;
+    if (f & 0x80) {
+      total = 5;  // 异常响应：slave + (fc|0x80) + exc + crc
+    } else if (fc == FC_READ_HOLDING || fc == FC_READ_INPUT) {
+      const uint8_t bc = buf[i + 2];
+      if (bc == 0 || (bc % 2) != 0) continue;
+      total = 3 + bc + 2;
+    } else {
+      total = 8;  // FC06 / FC10 响应固定 8 字节
+    }
+    if (static_cast<int>(buf.size()) < i + total) continue;  // 尚未收齐
+    const uint16_t calc = crc16_modbus(buf.data() + i, total - 2);
+    const uint16_t recv = static_cast<uint16_t>(buf[i + total - 2]) |
+                          (static_cast<uint16_t>(buf[i + total - 1]) << 8);
+    if (calc == recv) {
+      *frame_len = total;
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
 }  // namespace
 
 class ChassisDriverHw : public ChassisDriverBase {
@@ -70,7 +105,7 @@ class ChassisDriverHw : public ChassisDriverBase {
     serial_port_ = this->get_parameter("serial_port").as_string();
     baudrate_ = static_cast<uint32_t>(this->get_parameter("baudrate").as_int());
     slave_ = static_cast<uint8_t>(this->get_parameter("slave_id").as_int());
-    this->declare_parameter("response_timeout_ms", 25);  // 单帧应答超时
+    this->declare_parameter("response_timeout_ms", 50);  // 单帧应答超时（STM32 偶发慢应答，25ms 会丢帧）
     timeout_ms_ = this->get_parameter("response_timeout_ms").as_int();
     RCLCPP_INFO(this->get_logger(),
                 "chassis_driver_hw: port=%s baud=%u slave=0x%02X timeout=%dms",
@@ -196,7 +231,9 @@ class ChassisDriverHw : public ChassisDriverBase {
     return true;
   }
 
-  // 发一帧并收响应，返回是否成功（resp 已用 modbus_rtu 解析）
+  // 发一帧并收响应，返回是否成功（resp 已用 modbus_rtu 解析）。
+  // 鲁棒性：用 find_frame 扫描定位合法帧（跳过 STM32 调试垃圾），消费一帧后冲刷
+  // 尾部残留；失败日志限流，避免 50Hz 失败刷爆日志。
   bool transaction(const std::vector<uint8_t> &req, uint8_t expected_fc,
                    ModbusResponse &resp) {
     tcflush(fd_, TCIOFLUSH);
@@ -206,47 +243,59 @@ class ChassisDriverHw : public ChassisDriverBase {
     std::vector<uint8_t> buf;
     buf.reserve(64);
     const int64_t deadline = now_ms_mono() + timeout_ms_;
+    int off = -1;
+    int flen = 0;
     while (true) {
-      const int64_t remain = deadline - now_ms_mono();
+      const int remain = static_cast<int>(deadline - now_ms_mono());
       if (remain <= 0) break;
       struct pollfd pfd{fd_, POLLIN, 0};
-      if (poll(&pfd, 1, static_cast<int>(remain)) <= 0) break;  // 超时/出错
-      uint8_t tmp[128];
-      const ssize_t n = ::read(fd_, tmp, sizeof(tmp));
-      if (n > 0) {
-        buf.insert(buf.end(), tmp, tmp + n);
-        if (buf.size() >= 5) {
-          // Modbus RTU 用 3.5 字符间隔分帧：再等 ~10ms 收完尾部
-          struct pollfd pfd2{fd_, POLLIN, 0};
-          if (poll(&pfd2, 1, 10) > 0) {
-            const ssize_t n2 = ::read(fd_, tmp, sizeof(tmp));
-            if (n2 > 0) buf.insert(buf.end(), tmp, tmp + n2);
-          }
-          break;
-        }
+      // 2ms 粒度轮询：收齐一帧或超时即停，兼顾响应延迟与 CPU
+      if (poll(&pfd, 1, std::min(remain, 2)) > 0) {
+        uint8_t tmp[128];
+        const ssize_t n = ::read(fd_, tmp, sizeof(tmp));
+        if (n > 0) buf.insert(buf.end(), tmp, tmp + n);
       }
+      off = find_frame(buf, slave_, expected_fc, &flen);
+      if (off >= 0) break;
     }
-    if (buf.size() < 5) return false;
+
+    if (off < 0) {
+      const int64_t now = now_ms_mono();
+      if (now - last_err_log_ms_ >= 1000) {
+        RCLCPP_WARN(this->get_logger(),
+                    "modbus fc=0x%02X no valid frame (buf=%zu) within %dms "
+                    "(STM32 debug bytes or slow reply; retry next tick)",
+                    expected_fc, buf.size(), timeout_ms_);
+        last_err_log_ms_ = now;
+      }
+      return false;
+    }
 
     switch (expected_fc) {
       case FC_READ_HOLDING:
       case FC_READ_INPUT:
-        resp = parse_read_response(buf.data(), buf.size(), slave_, expected_fc);
+        resp = parse_read_response(buf.data() + off, flen, slave_, expected_fc);
         break;
       case FC_WRITE_SINGLE:
-        resp = parse_write_single_response(buf.data(), buf.size(), slave_);
+        resp = parse_write_single_response(buf.data() + off, flen, slave_);
         break;
       case FC_WRITE_MULTIPLE:
-        resp = parse_write_multiple_response(buf.data(), buf.size(), slave_);
+        resp = parse_write_multiple_response(buf.data() + off, flen, slave_);
         break;
       default:
         return false;
     }
     if (resp.error != ModbusError::OK) {
-      RCLCPP_WARN(this->get_logger(), "modbus fc=0x%02X fail: err=%d",
-                  expected_fc, static_cast<int>(resp.error));
+      const int64_t now = now_ms_mono();
+      if (now - last_err_log_ms_ >= 1000) {
+        RCLCPP_WARN(this->get_logger(), "modbus fc=0x%02X parse fail: err=%d",
+                    expected_fc, static_cast<int>(resp.error));
+        last_err_log_ms_ = now;
+      }
       return false;
     }
+    // 消费一帧后冲刷尾部残留/调试垃圾，避免污染下一事务
+    tcflush(fd_, TCIFLUSH);
     return true;
   }
 
@@ -254,7 +303,7 @@ class ChassisDriverHw : public ChassisDriverBase {
   std::string serial_port_;
   uint32_t baudrate_ = DEFAULT_BAUDRATE;
   uint8_t slave_ = DEFAULT_SLAVE;
-  int timeout_ms_ = 25;
+  int timeout_ms_ = 50;
 
   int fd_ = -1;  // 串口文件描述符
   int64_t last_err_log_ms_ = 0;  // 串口错误日志限流时间戳

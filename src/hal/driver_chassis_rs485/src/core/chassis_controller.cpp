@@ -118,13 +118,32 @@ bool ChassisController::exit_ota(bool force, int64_t now_ms, std::string &err) {
 // ----------------------------------------------------------------------------
 void ChassisController::mark_feedback_ok(int64_t now_ms) {
   last_feedback_ms_ = now_ms;
+  first_fail_ms_ = -1;
   ++heartbeat_;
+  // 反馈恢复：若 FAULT 仅因反馈离线(0x0101)，自动回 NORMAL；
+  // 硬件类故障不自动恢复，需人工 clear_fault / exit_ota(force)。
+  // 恢复后清看门狗，等新的有效 /cmd_vel 再运动，避免误恢复瞬间窜车。
+  if (mode_ == ChassisMode::FAULT && fault_code_ == 0x0101) {
+    fault_code_ = 0;
+    fault_reason_.clear();
+    mode_ = ChassisMode::NORMAL;
+    estop_latched_ = false;
+    last_cmd_enable_ = false;
+    last_cmd_ms_ = -1;
+  }
 }
 
 void ChassisController::mark_feedback_fail(int64_t now_ms) {
   if (last_feedback_ms_ < 0) {
-    // 从未成功过：给一个启动宽限，超过 offline_timeout 仍失败 → FAULT
-    last_feedback_ms_ = now_ms - cfg_.offline_timeout_ms - 1;
+    // 从未成功过：记录首次失败时间，给真实 offline_timeout 宽限。
+    // 修复前代码写 last_feedback_ms_ = now - offline - 1，导致第一次读失败
+    // 立即满足 (now - last) > offline → 永久锁存 FAULT，启动期一次抖动就锁死。
+    if (first_fail_ms_ < 0) first_fail_ms_ = now_ms;
+    if (now_ms - first_fail_ms_ > cfg_.offline_timeout_ms) {
+      mark_fault(0x0101, "chassis feedback offline > " +
+                             std::to_string(cfg_.offline_timeout_ms) + "ms");
+    }
+    return;
   }
   if ((now_ms - last_feedback_ms_) > cfg_.offline_timeout_ms) {
     mark_fault(0x0101, "chassis feedback offline > " +
