@@ -15,7 +15,13 @@ add_executable(app_alarm_warn_node
 )
 ament_target_dependencies(app_alarm_warn_node rclcpp robot_msgs std_msgs)
 
-install(TARGETS app_alarm_warn_node
+# 联调专用：PC 端经 cmd/device 远程开/关模拟异常告警
+add_executable(sim_alarm_control_node
+  src/sim_alarm_control_node.cpp
+)
+ament_target_dependencies(sim_alarm_control_node rclcpp robot_msgs)
+
+install(TARGETS app_alarm_warn_node sim_alarm_control_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

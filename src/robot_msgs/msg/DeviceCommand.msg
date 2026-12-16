@@ -4,6 +4,8 @@ uint8 CMD_FORCE_UNLOCK=1
 uint8 CMD_STOP=2
 uint8 CMD_ENTER_REMOTE=3
 uint8 CMD_EXIT_REMOTE=4
+uint8 CMD_SIM_ALARM_ON=5   # 联调专用：一键开启模拟异常告警（BMS 保护轮换 + 周期自检告警）
+uint8 CMD_SIM_ALARM_OFF=6  # 联调专用：一键关闭模拟异常告警（BMS 数据恢复→告警 CLEARED，停发周期告警）
 uint8 UNIT_C=0
 uint8 UNIT_F=1
 

@@ -241,6 +241,8 @@ bool parse_device_cmd(const std::string & s, uint8_t & out) {
   if (s == "STOP")            { out = D::CMD_STOP; return true; }
   if (s == "ENTER_REMOTE")    { out = D::CMD_ENTER_REMOTE; return true; }
   if (s == "EXIT_REMOTE")     { out = D::CMD_EXIT_REMOTE; return true; }
+  if (s == "SIM_ALARM_ON")    { out = D::CMD_SIM_ALARM_ON; return true; }
+  if (s == "SIM_ALARM_OFF")   { out = D::CMD_SIM_ALARM_OFF; return true; }
   return false;
 }
 

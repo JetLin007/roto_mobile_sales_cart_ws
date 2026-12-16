@@ -35,6 +35,7 @@
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -63,6 +64,26 @@ class OrderTaskNode : public rclcpp::Node {
     this->declare_parameter("executor_tick_ms", 100);  // 模拟执行器推进步长
     cart_id_ = this->get_parameter("cart_id").as_string();
     const int tick_ms = this->get_parameter("executor_tick_ms").as_int();
+
+    // ---- 订单异常模拟（联调用，默认关闭）----
+    // sim_fail_all_actions=true：整订单所有动作必定 FAILED（外设坏了全部不出货）
+    // sim_fail_random_prob∈[0,1]：每个动作独立概率 FAILED（偶发故障联调）
+    // sim_fail_action_ids：指定 action_id 列表强制 FAILED（细粒度）
+    this->declare_parameter<bool>("sim_fail_all_actions", false);
+    this->declare_parameter<double>("sim_fail_random_prob", 0.0);
+    // 注意：必须显式 std::vector<std::string>{}，不能用裸 {}——
+    // 否则 rclcpp 把 {} 当 initializer_list，参数类型不注册，节点启动即抛
+    // UninitializedStaticallyTypedParameterException 崩溃。
+    this->declare_parameter<std::vector<std::string>>("sim_fail_action_ids",
+                                                       std::vector<std::string>{});
+    const bool fail_all = this->get_parameter("sim_fail_all_actions").as_bool();
+    const double fail_prob = this->get_parameter("sim_fail_random_prob").as_double();
+    const auto fail_ids = this->get_parameter("sim_fail_action_ids").as_string_array();
+
+    // ---- 动态配置（config/update 热更新，无需重启）----
+    // allowed_skus：SKU 售卖白名单，空数组=不限制；非空时非白名单 SKU 订单直接拒单。
+    this->declare_parameter<std::vector<std::string>>("allowed_skus",
+                                                       std::vector<std::string>{});
 
     // ---- 发布者 ----
     pub_ack_ = this->create_publisher<CommandAck>("/cmd/ack", 10);
@@ -107,7 +128,16 @@ class OrderTaskNode : public rclcpp::Node {
     cli_set_ = svc_node_->create_client<StateSet>("/state/set");
 
     // ---- 执行器（模拟；硬件就绪后换 PeripheralCmd 客户端实现）----
-    executor_ = std::make_shared<core::SimulatedExecutor>();
+    // 注入订单异常模拟参数，联调时可按需开启；生产 launch_board 不传即默认全成功。
+    core::SimulatedExecutor::Timing t;
+    executor_ = std::make_shared<core::SimulatedExecutor>(
+        t, fail_ids, fail_all, fail_prob);
+    if (fail_all || fail_prob > 0.0 || !fail_ids.empty()) {
+      RCLCPP_WARN(this->get_logger(),
+                  "[SIM MODE] order_task anomaly simulation ENABLED: "
+                  "fail_all=%d fail_prob=%.2f fail_ids=%zu",
+                  fail_all, fail_prob, fail_ids.size());
+    }
     exec_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(tick_ms),
         std::bind(&OrderTaskNode::executor_tick, this));
@@ -215,6 +245,25 @@ class OrderTaskNode : public rclcpp::Node {
   void on_order(const OrderCommand::SharedPtr cmd) {
     const int64_t now = now_ms();
     const std::string & ack_id = cmd->header.msg_id;
+
+    // 动态配置：allowed_skus 白名单（空=不限制）。非白名单 SKU 直接拒单，不进账本。
+    // 热更新：config_node 远程 set allowed_skus，下一笔订单即生效，无需重启。
+    std::vector<std::string> allowed_skus;
+    this->get_parameter("allowed_skus", allowed_skus);
+    if (!allowed_skus.empty()) {
+      for (const auto & act : cmd->actions) {
+        if (std::find(allowed_skus.begin(), allowed_skus.end(), act.sku) ==
+            allowed_skus.end()) {
+          RCLCPP_WARN(this->get_logger(),
+                      "order rejected: sku '%s' not in allowed_skus whitelist (task=%s)",
+                      act.sku.c_str(), cmd->task_id.c_str());
+          publish_ack(ack_id, "cmd/order", CommandAck::ACK_FAILED, {},
+                      CommandAck::QR_NONE, false, cmd->task_id, "SKU_NOT_ALLOWED");
+          return;
+        }
+      }
+    }
+
     auto acc = book_.record_order(*cmd, now);
 
     switch (acc.outcome) {

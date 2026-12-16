@@ -10,6 +10,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(robot_msgs REQUIRED)
+find_package(nlohmann_json REQUIRED)
 
 include_directories(include)
 
@@ -18,7 +19,7 @@ add_executable(service_config_node
   src/core/config_manager.cpp
   src/node/config_node.cpp
 )
-ament_target_dependencies(service_config_node rclcpp robot_msgs)
+ament_target_dependencies(service_config_node rclcpp robot_msgs nlohmann_json)
 
 install(TARGETS service_config_node
   DESTINATION lib/${PROJECT_NAME}

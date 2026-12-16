@@ -44,7 +44,13 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
                               description='（模拟模式忽略）底盘串口，仅保留参数兼容'),
-
+        DeclareLaunchArgument('sim_bms_fault', default_value='false',
+                              description='true=driver_bms_sim 轮换模拟 6 种 BMS 保护故障（低压/过压/过放/过流/短路/过温），供验证 alarm/notify 链路；默认 false 保持健康电池数据'),
+        DeclareLaunchArgument('sim_order_fail_all', default_value='false',
+                              description='true=order_task 模拟整订单所有动作必定 FAILED，供验证 task/event 的 FAILED 终态与全失败收尾；默认 false'),
+        DeclareLaunchArgument('sim_order_fail_prob', default_value='0.0',
+                              description='[0.0-1.0] 每个订单动作独立概率 FAILED，模拟偶发外设故障联调；默认 0.0 不随机失败'),
+        
         # ---- HAL 层（stub：无真实硬件，发假数据）----
         Node(package='driver_gps', executable='driver_gps_stub', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_stub', name='driver_ultrasonic'),
@@ -55,32 +61,44 @@ def generate_launch_description():
         Node(package='driver_chassis_rs485', executable='driver_chassis_stub', name='driver_chassis',
              parameters=[{'cart_id': SIM_CART_ID}]),
         # BMS 模拟：发 /battery/status（SOC~80% / 48V / 25℃）→ state_mgr 自检通过 +
-        # state/report 的 battery 有逼真数据；刻意保持健康不触发低电误报
-        Node(package='driver_bms_sim', executable='driver_bms_sim', name='driver_bms'),
+        # state/report 的 battery 有逼真数据；刻意保持健康不触发低电误报。
+        # sim_bms_fault:=true 时轮换模拟 6 种 BMS 保护故障，供验证 alarm/notify 链路。
+        Node(package='driver_bms_sim', executable='driver_bms_sim', name='driver_bms',
+             parameters=[{'sim_bms_fault_enabled': LaunchConfiguration('sim_bms_fault')}]),
 
         # ---- Service 层 ----
         # state_mgr：整车状态机 + 指令仲裁 + /state/get|set 服务端
         # 模拟联调：放宽心跳阈值到 5000ms（避免 DDS 偶发抖动误判 FAULT），
         # 并开启 fault_auto_recover（心跳恢复后自动 FAULT→IDLE，不卡死联调）；
-        # 生产 launch_board 不传这两个参数，保持默认 1500ms + 不自动恢复（安全）。
+        # react_to_critical_alarm=false：联调期 CRITICAL 告警（如 BMS 保护）只上行
+        #   alarm/notify 不触发整车 FAULT 降级，避免 system_state 跳动干扰观察；
+        #   要验证"告警→FAULT 降级"联动时改回 true（生产 launch_board 默认 true，安全）。
+        # 生产 launch_board 不传这些参数，保持默认 1500ms + 不自动恢复 + 告警降级。
         Node(package='service_state_mgr', executable='state_mgr_node', name='state_mgr',
              parameters=[{'cart_id': SIM_CART_ID,
                           'heartbeat_timeout_ms': 5000,
                           'fault_auto_recover': True,
-                          'fault_auto_recover_grace_ms': 3000}]),
+                          'fault_auto_recover_grace_ms': 3000,
+                          'react_to_critical_alarm': False}]),
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
              name='service_cloud_comm',
              parameters=[bridge_default]),
         Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm'),
         # config：订阅 /config/update 做配置热更新
-        Node(package='service_config', executable='service_config_node', name='service_config'),
+        # target_nodes：APPLIED 后推送 payload 字符串到这些节点；业务参数（心跳/SKU 白名单）按 key 映射独立推送
+        Node(package='service_config', executable='service_config_node', name='service_config',
+             parameters=[{'target_nodes': ['/state_mgr', '/app_order_task']}]),
         # time_sync：主动上行 cmd/time_sync_req + 消费 cmd/time_sync_resp 计算时钟 offset
         Node(package='service_time_sync', executable='time_sync_node', name='time_sync',
              parameters=[{'cart_id': SIM_CART_ID}]),
 
         # ---- App 层 ----
-        Node(package='app_order_task', executable='app_order_task_node', name='app_order_task'),
+        Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
+             parameters=[{'sim_fail_all_actions': LaunchConfiguration('sim_order_fail_all'),
+                          'sim_fail_random_prob': LaunchConfiguration('sim_order_fail_prob')}]),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
+        # 联调专用：接收 cmd/device 的 SIM_ALARM_ON(5)/OFF(6) 远程开/关模拟异常告警
+        Node(package='app_alarm_warn', executable='sim_alarm_control_node', name='sim_alarm_control'),
 
         # ota_app: 统一节点名 app_ota_manager
         Node(package='service_ota_app', executable='app_ota_manager_node',

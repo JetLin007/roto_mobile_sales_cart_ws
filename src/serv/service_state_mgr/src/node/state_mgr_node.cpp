@@ -37,6 +37,7 @@
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -149,6 +150,25 @@ class StateMgrNode : public rclcpp::Node {
     publish_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(publish_ms),
         std::bind(&StateMgrNode::publish_snapshot, this));
+    // 动态配置：state_publish_hz 被 config_node 远程 set 时，重建上报定时器（热更新，无需重启）
+    param_cb_handle_ = this->add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter> & params) {
+          rcl_interfaces::msg::SetParametersResult result;
+          result.successful = true;
+          for (const auto & p : params) {
+            if (p.get_name() == "state_publish_hz") {
+              double new_hz = p.as_double();
+              int new_ms = std::max(100, static_cast<int>(1000.0 / std::max(new_hz, 0.1)));
+              publish_timer_->cancel();
+              publish_timer_ = this->create_wall_timer(
+                  std::chrono::milliseconds(new_ms),
+                  std::bind(&StateMgrNode::publish_snapshot, this));
+              RCLCPP_INFO(this->get_logger(),
+                          "state_publish_hz hot-updated to %.3f (period=%dms)", new_hz, new_ms);
+            }
+          }
+          return result;
+        });
     // 看门狗 2Hz：心跳超时降级 + INIT 自检推进
     watchdog_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(500),
@@ -560,6 +580,7 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
   rclcpp::TimerBase::SharedPtr arbitrate_timer_;
 };

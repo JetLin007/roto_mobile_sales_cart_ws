@@ -20,6 +20,11 @@ SimulatedExecutor::SimulatedExecutor() = default;
 SimulatedExecutor::SimulatedExecutor(Timing t, std::vector<std::string> fail_action_ids)
     : timing_(t), fail_ids_(std::move(fail_action_ids)) {}
 
+SimulatedExecutor::SimulatedExecutor(Timing t, std::vector<std::string> fail_action_ids,
+                                    bool fail_all, double fail_random_prob)
+    : timing_(t), fail_ids_(std::move(fail_action_ids)),
+      fail_all_(fail_all), fail_random_prob_(std::clamp(fail_random_prob, 0.0, 1.0)) {}
+
 // 构造一个 PeripheralResult 中间态/终态
 static PR make_result(const std::string & action_id, const std::string & module_id,
                       uint8_t status, uint32_t success, uint32_t failed,
@@ -40,8 +45,15 @@ static PR make_result(const std::string & action_id, const std::string & module_
 void SimulatedExecutor::start(const std::string & task_id,
                               const OA & action, int64_t now_ms,
                               ResultCallback on_result) {
-  const bool fail = std::find(fail_ids_.begin(), fail_ids_.end(), action.action_id) !=
-                    fail_ids_.end();
+  // 三层失败判定（任意一层命中即 FAILED）：
+  //   1. fail_all_     —— 整订单所有动作强制失败
+  //   2. fail_ids_ 命中 —— 该 action_id 在预指定的失败列表中
+  //   3. 概率随机       —— fail_random_prob_∈[0,1) 触发
+  const bool by_id = std::find(fail_ids_.begin(), fail_ids_.end(), action.action_id) !=
+                     fail_ids_.end();
+  std::uniform_real_distribution<double> dist(0.0, 1.0);
+  const bool by_prob = fail_random_prob_ > 0.0 && dist(rng_) < fail_random_prob_;
+  const bool fail = fail_all_ || by_id || by_prob;
   const uint16_t qty = action.params.qty;
 
   auto push = [&](int64_t offset, PR res) {

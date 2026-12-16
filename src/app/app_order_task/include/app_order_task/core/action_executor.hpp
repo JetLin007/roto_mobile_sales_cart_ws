@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -60,9 +61,13 @@ class SimulatedExecutor : public IActionExecutor {
   };
 
   // 注：Timing 含类内默认成员初始化（NSDMI），GCC 不允许其作为在类内声明的
-  //     默认实参，故拆成两个构造函数（默认构造 + 带参构造）。
+  //     默认实参，故拆成多个构造函数覆盖不同组合。
   SimulatedExecutor();
   SimulatedExecutor(Timing t, std::vector<std::string> fail_action_ids);
+  // 订单异常专用：fail_all=true 所有动作必定 FAILED；
+  // fail_random_prob ∈ [0,1) 每个动作独立概率 FAILED（与 fail_ids_ 叠加生效）。
+  SimulatedExecutor(Timing t, std::vector<std::string> fail_action_ids,
+                    bool fail_all, double fail_random_prob);
 
   void start(const std::string & task_id,
              const robot_msgs::msg::OrderAction & action,
@@ -81,6 +86,9 @@ class SimulatedExecutor : public IActionExecutor {
   };
   Timing timing_;
   std::vector<std::string> fail_ids_;
+  bool fail_all_{false};          // 整订单所有动作强制失败
+  double fail_random_prob_{0.0};  // 每个动作独立概率失败
+  std::mt19937 rng_{0};            // 确定性随机（固定种子，便于复现联调场景）
   std::vector<Step> steps_;  // 待触发步骤（tick 时扫描）
 };
 

@@ -82,7 +82,9 @@ def generate_launch_description():
         Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm'),
         # config：订阅 /config/update 做配置热更新；缺它云端下发的 config/update 会被丢弃
         # 注意：该节点只声明了 config_base_dir / target_nodes，未声明 cart_id，不要传 cart_id
-        Node(package='service_config', executable='service_config_node', name='service_config'),
+        # target_nodes：APPLIED 后推送 payload 字符串到这些节点；业务参数按 key 映射独立推送
+        Node(package='service_config', executable='service_config_node', name='service_config',
+             parameters=[{'target_nodes': ['/state_mgr', '/app_order_task']}]),
 
         # ---- App 层 ----
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task'),

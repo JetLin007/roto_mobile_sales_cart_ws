@@ -9,11 +9,15 @@
 //   所有校验与文件持久化都在 core/ConfigManager 里，本文件不写业务分支。
 // =============================================================================
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp/parameter_client.hpp"
 #include "service_config/core/config_manager.hpp"
 
 #include "robot_msgs/msg/config_update.hpp"
 #include "robot_msgs/srv/config_reload.hpp"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -42,6 +46,16 @@ class ConfigNode : public rclcpp::Node {
         std::bind(&ConfigNode::on_reload, this, std::placeholders::_1,
                   std::placeholders::_2));
 
+    // 业务参数热更新：payload 解析后按 key 映射推到目标节点（数据驱动，无需重启）
+    params_state_mgr_ = std::make_shared<rclcpp::AsyncParametersClient>(
+        this->get_node_base_interface(), this->get_node_topics_interface(),
+        this->get_node_graph_interface(),
+        this->get_node_services_interface(), "/state_mgr");
+    params_order_task_ = std::make_shared<rclcpp::AsyncParametersClient>(
+        this->get_node_base_interface(), this->get_node_topics_interface(),
+        this->get_node_graph_interface(),
+        this->get_node_services_interface(), "/app_order_task");
+
     RCLCPP_INFO(this->get_logger(),
                 "service_config started: base_dir=%s, target_nodes=%zu",
                 base_dir_.c_str(), target_nodes_.size());
@@ -56,7 +70,8 @@ class ConfigNode : public rclcpp::Node {
         RCLCPP_INFO(this->get_logger(),
                     "config applied: id=%s version=%s action=%u",
                     msg->config_id.c_str(), out.version.c_str(), msg->action);
-        push_to_target_nodes(out.version, msg->payload_json);
+        push_business_params(msg->payload_json);        // 按 key 推业务参数到目标节点（热更新核心）
+        push_to_target_nodes(out.version, msg->payload_json);  // 兼容：推 payload 字符串
         break;
       case core::ConfigManager::Result::ALREADY_CURRENT:
         RCLCPP_INFO(this->get_logger(),
@@ -91,6 +106,46 @@ class ConfigNode : public rclcpp::Node {
     }
   }
 
+  // 业务参数热更新核心：解析 payload JSON，按已知 key 映射推到目标节点。
+  // 映射表（PC 端 config/update.payload 里的 key -> 目标节点参数）：
+  //   heartbeat_interval_sec -> /state_mgr.state_publish_hz  (换算 hz = 1/sec)
+  //   allowed_skus           -> /app_order_task.allowed_skus  (string_array，空=不限制)
+  // 目标节点未就绪则跳过，不阻塞配置回调；fire-and-forget 不等 future。
+  void push_business_params(const std::string & payload) {
+    nlohmann::json j;
+    try {
+      j = nlohmann::json::parse(payload);
+    } catch (...) {
+      RCLCPP_WARN(this->get_logger(),
+                  "config payload parse failed, skip business param push");
+      return;
+    }
+    if (j.contains("heartbeat_interval_sec") &&
+        j["heartbeat_interval_sec"].is_number()) {
+      double sec = j["heartbeat_interval_sec"].get<double>();
+      double hz = 1.0 / std::max(sec, 0.1);
+      if (params_state_mgr_->service_is_ready()) {
+        params_state_mgr_->set_parameters(
+            {rclcpp::Parameter("state_publish_hz", hz)});
+        RCLCPP_INFO(this->get_logger(),
+                    "push heartbeat_interval_sec=%.1f -> state_mgr.state_publish_hz=%.3f",
+                    sec, hz);
+      }
+    }
+    if (j.contains("allowed_skus") && j["allowed_skus"].is_array()) {
+      std::vector<std::string> skus;
+      for (const auto & s : j["allowed_skus"]) {
+        if (s.is_string()) skus.push_back(s.get<std::string>());
+      }
+      if (params_order_task_->service_is_ready()) {
+        params_order_task_->set_parameters(
+            {rclcpp::Parameter("allowed_skus", skus)});
+        RCLCPP_INFO(this->get_logger(),
+                    "push allowed_skus (%zu items) -> app_order_task", skus.size());
+      }
+    }
+  }
+
   // 最佳努力：把新版本号推送到目标节点的 ROS 参数（节点不在则跳过）
   void push_to_target_nodes(const std::string & version,
                             const std::string & payload) {
@@ -118,6 +173,8 @@ class ConfigNode : public rclcpp::Node {
   std::unique_ptr<core::ConfigManager> manager_;
   rclcpp::Subscription<ConfigUpdate>::SharedPtr sub_config_;
   rclcpp::Service<ConfigReload>::SharedPtr srv_reload_;
+  rclcpp::AsyncParametersClient::SharedPtr params_state_mgr_;
+  rclcpp::AsyncParametersClient::SharedPtr params_order_task_;
 };
 
 }  // namespace service_config
