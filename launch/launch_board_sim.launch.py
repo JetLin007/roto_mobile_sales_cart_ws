@@ -1,0 +1,89 @@
+"""板端模拟启动文件（RK3576S / RK3588，不接任何外设）。
+
+用途：把 RK 平台寄给云端后台团队联调时，无真实硬件情况下跑通整车 ROS 链路，
+     让 state_mgr 自检通过进入 IDLE，从而验证全部云端通信（订单/远控/设备/
+     配置/OTA/对时/状态/库存/告警）。HAL 层全部使用 *_stub 发假数据；
+     BMS 由独立的 driver_bms_sim 节点模拟（发 /battery/status）。
+
+与 launch_board.launch.py 的差异：
+  - HAL: *_hw → *_stub（gps/ultrasonic/gpio/camera/chassis），不打开任何串口
+  - 不启动 driver_remote_24g（无 2.4G 遥控器；云端联调不需要）
+  - 新增 driver_bms_sim（发逼真电池假数据）
+  - 其余 Service / App 节点与 broker 配置与 board 版完全一致
+生产环境（接真实硬件）请用 launch_board.launch.py。
+"""
+import os
+from launch import LaunchDescription
+from launch_ros.actions import Node
+from launch.substitutions import LaunchConfiguration
+from launch.actions import DeclareLaunchArgument
+
+# OTA 共享目录（与 board 版一致，宿主挂载对齐）
+OTA_DIR = "/opt/roto_ws/data/ota"
+PARAMS = os.path.join(OTA_DIR, "params.yaml")
+
+SIM_CART_ID = 'cart-0000001'
+
+# bridge 配置 - 与 board 版一致，连 Windows Python simulator broker（联调云端用）
+bridge_default = {
+    'cloud_broker':  '192.168.0.80',
+    'cloud_port':    1885,
+    'cloud_tls':     False,
+    'cloud_username': '',   # 空 = CONNECT 不设 username bit（Python broker 兼容）
+    'cloud_password': '',
+    'device_id':     SIM_CART_ID,
+    'ota_app_topic':     f'cart/{SIM_CART_ID}/ota/app/version',
+    'ota_chassis_topic': f'cart/{SIM_CART_ID}/ota/chassis/version',
+    'ota_status_topic':  f'cart/{SIM_CART_ID}/ota/status',
+}
+
+
+def generate_launch_description():
+    ota_params = [PARAMS] if os.path.isfile(PARAMS) else []
+
+    return LaunchDescription([
+        DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
+                              description='（模拟模式忽略）底盘串口，仅保留参数兼容'),
+
+        # ---- HAL 层（stub：无真实硬件，发假数据）----
+        Node(package='driver_gps', executable='driver_gps_stub', name='driver_gps'),
+        Node(package='driver_ultrasonic', executable='driver_ultrasonic_stub', name='driver_ultrasonic'),
+        Node(package='driver_gpio', executable='driver_gpio_stub', name='driver_gpio'),
+        Node(package='driver_camera', executable='driver_camera_stub', name='driver_camera'),
+        # 底盘 stub：不打开串口，20ms 控制环发 /chassis/status|mode|io_status，
+        # 反馈 comm_ok=true / fault_code=0 / estop=false → state_mgr 判定 chassis 在线
+        Node(package='driver_chassis_rs485', executable='driver_chassis_stub', name='driver_chassis',
+             parameters=[{'cart_id': SIM_CART_ID}]),
+        # BMS 模拟：发 /battery/status（SOC~80% / 48V / 25℃）→ state_mgr 自检通过 +
+        # state/report 的 battery 有逼真数据；刻意保持健康不触发低电误报
+        Node(package='driver_bms_sim', executable='driver_bms_sim', name='driver_bms'),
+
+        # ---- Service 层 ----
+        # state_mgr：整车状态机 + 指令仲裁 + /state/get|set 服务端
+        # 模拟联调：放宽心跳阈值到 5000ms（避免 DDS 偶发抖动误判 FAULT），
+        # 并开启 fault_auto_recover（心跳恢复后自动 FAULT→IDLE，不卡死联调）；
+        # 生产 launch_board 不传这两个参数，保持默认 1500ms + 不自动恢复（安全）。
+        Node(package='service_state_mgr', executable='state_mgr_node', name='state_mgr',
+             parameters=[{'cart_id': SIM_CART_ID,
+                          'heartbeat_timeout_ms': 5000,
+                          'fault_auto_recover': True,
+                          'fault_auto_recover_grace_ms': 3000}]),
+        Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
+             name='service_cloud_comm',
+             parameters=[bridge_default]),
+        Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm'),
+        # config：订阅 /config/update 做配置热更新
+        Node(package='service_config', executable='service_config_node', name='service_config'),
+        # time_sync：主动上行 cmd/time_sync_req + 消费 cmd/time_sync_resp 计算时钟 offset
+        Node(package='service_time_sync', executable='time_sync_node', name='time_sync',
+             parameters=[{'cart_id': SIM_CART_ID}]),
+
+        # ---- App 层 ----
+        Node(package='app_order_task', executable='app_order_task_node', name='app_order_task'),
+        Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
+
+        # ota_app: 统一节点名 app_ota_manager
+        Node(package='service_ota_app', executable='app_ota_manager_node',
+             name='app_ota_manager',
+             parameters=ota_params),
+    ])

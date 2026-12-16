@@ -23,6 +23,9 @@
 #include "robot_msgs/msg/cancel_result.hpp"
 #include "robot_msgs/msg/cart_state.hpp"
 #include "robot_msgs/msg/command_ack.hpp"
+#include "robot_msgs/msg/device_command.hpp"
+#include "robot_msgs/msg/rfid_diff.hpp"
+#include "robot_msgs/msg/rfid_inventory.hpp"
 #include "robot_msgs/msg/local_order_cancel.hpp"
 #include "robot_msgs/msg/local_order_start.hpp"
 #include "robot_msgs/msg/order_cancel.hpp"
@@ -39,7 +42,10 @@
 #include <vector>
 
 using robot_msgs::msg::CommandAck;
+using robot_msgs::msg::DeviceCommand;
 using robot_msgs::msg::LocalOrderCancel;
+using robot_msgs::msg::RfidDiff;
+using robot_msgs::msg::RfidInventory;
 using robot_msgs::msg::LocalOrderStart;
 using robot_msgs::msg::OrderCancel;
 using robot_msgs::msg::OrderCommand;
@@ -61,6 +67,8 @@ class OrderTaskNode : public rclcpp::Node {
     // ---- 发布者 ----
     pub_ack_ = this->create_publisher<CommandAck>("/cmd/ack", 10);
     pub_event_ = this->create_publisher<TaskEvent>("/task/event", 10);
+    // /cloud/rfid：解锁完成后的模拟盘点 → service_cloud_comm 转 rfid/inventory
+    pub_rfid_ = this->create_publisher<RfidInventory>("/cloud/rfid", 10);
 
     // ---- 订阅者 ----
     sub_order_ = this->create_subscription<OrderCommand>(
@@ -83,10 +91,20 @@ class OrderTaskNode : public rclcpp::Node {
     sub_local_cancel_ = this->create_subscription<LocalOrderCancel>(
         "/local/order/cancel", 10,
         std::bind(&OrderTaskNode::on_local_cancel, this, std::placeholders::_1));
+    // 设备命令（协议 2.2.5 cmd/device）：处理 SET_TEMPERATURE / FORCE_UNLOCK / STOP，
+    // 模拟执行后回 cmd/device ACK；ENTER/EXIT_REMOTE 由 state_mgr 处理并回 ACK。
+    sub_device_ = this->create_subscription<DeviceCommand>(
+        "/device/command", 10,
+        std::bind(&OrderTaskNode::on_device, this, std::placeholders::_1));
 
     // ---- 服务客户端 ----
-    cli_get_ = this->create_client<StateGet>("/state/get");
-    cli_set_ = this->create_client<StateSet>("/state/set");
+    // 独立节点 svc_node_ 仅用于同步调用 /state/get|set：回调里不能对主节点
+    // 调 spin_until_future_complete（主节点已被 MultiThreadedExecutor 持有，
+    // 再临时 add 同一节点会抛 "already been added to an executor"，cyclonedds
+    // 下必现崩溃）。用独立节点做临时 executor 的 add 对象即可规避。
+    svc_node_ = std::make_shared<rclcpp::Node>("order_task_svc_client");
+    cli_get_ = svc_node_->create_client<StateGet>("/state/get");
+    cli_set_ = svc_node_->create_client<StateSet>("/state/set");
 
     // ---- 执行器（模拟；硬件就绪后换 PeripheralCmd 客户端实现）----
     executor_ = std::make_shared<core::SimulatedExecutor>();
@@ -165,7 +183,7 @@ class OrderTaskNode : public rclcpp::Node {
   bool get_state(uint8_t & out_state) {
     auto req = std::make_shared<StateGet::Request>();
     auto fut = cli_get_->async_send_request(req);
-    if (rclcpp::spin_until_future_complete(this->shared_from_this(), fut,
+    if (rclcpp::spin_until_future_complete(svc_node_, fut,
                                            std::chrono::seconds(2)) !=
         rclcpp::FutureReturnCode::SUCCESS) {
       RCLCPP_ERROR(this->get_logger(), "/state/get 调用超时/失败");
@@ -182,7 +200,7 @@ class OrderTaskNode : public rclcpp::Node {
     req->requester = "order_task";
     req->reason = reason;
     auto fut = cli_set_->async_send_request(req);
-    if (rclcpp::spin_until_future_complete(this->shared_from_this(), fut,
+    if (rclcpp::spin_until_future_complete(svc_node_, fut,
                                            std::chrono::seconds(2)) !=
         rclcpp::FutureReturnCode::SUCCESS) {
       RCLCPP_ERROR(this->get_logger(), "/state/set 调用超时/失败");
@@ -275,11 +293,44 @@ class OrderTaskNode : public rclcpp::Node {
                         const robot_msgs::msg::PeripheralResult & res) {
     auto ar = book_.apply_result(task_id, res);
     if (ar.changed) publish_event(task_id, "");
+    // 解锁完成：模拟 RFID 盘点（取走商品 → STATUS_TAKEN），上行 rfid/inventory
+    if (res.status == robot_msgs::msg::PeripheralResult::STATUS_UNLOCKED) {
+      publish_mock_rfid(task_id, res);
+    }
     if (ar.all_final) {
       RCLCPP_INFO(this->get_logger(), "task %s all actions final (v%d), back to IDLE",
                   task_id.c_str(), ar.event_version);
       set_state(robot_msgs::msg::CartState::STATE_IDLE, "任务 " + task_id + " 完成");
     }
+  }
+
+  // 模拟 RFID 盘点（协议 2.2.14 rfid/inventory）：解锁后商品被取走，
+  // 上报一次最终盘点差异（baseline→current 少一个标签，verification=VR_MATCH）。
+  // 真实硬件由 RFID 读写器驱动提供，此处仅模拟链路与数据结构。
+  void publish_mock_rfid(const std::string & task_id,
+                         const robot_msgs::msg::PeripheralResult & res) {
+    RfidInventory m;
+    m.header.msg_id = cart_id_ + "-rfid-" + std::to_string(now_ms());
+    m.header.timestamp_ms = now_ms();
+    m.header.protocol_version = "1.3";
+    m.header.cart_id = cart_id_;
+    m.task_id = task_id;
+    m.action_id = res.action_id;
+    m.transaction_id = task_id + "-tx-" + res.action_id;
+    m.cabinet_id = res.module_id.empty() ? "MERCH-01" : res.module_id;
+    m.baseline_tags = {"E2000017000", "E2000017001"};   // 柜内原有标签
+    m.current_tags = {"E2000017000"};                    // 取走一件后
+    RfidDiff d;
+    d.rfid_code = "E2000017001";
+    d.status = RfidDiff::STATUS_TAKEN;
+    m.diff_tags = {d};
+    m.verification_result = RfidInventory::VR_MATCH;
+    m.action_ids = {res.action_id};
+    m.is_final = true;
+    pub_rfid_->publish(m);
+    RCLCPP_INFO(this->get_logger(),
+                "rfid/inventory published: task=%s action=%s cabinet=%s (TAKEN 1 item)",
+                task_id.c_str(), res.action_id.c_str(), m.cabinet_id.c_str());
   }
 
   // -------------------------------------------------------------------------
@@ -369,6 +420,37 @@ class OrderTaskNode : public rclcpp::Node {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 设备命令（协议 2.2.5 cmd/device）：业务/外设类命令的模拟执行 + ACK
+  //   SET_TEMPERATURE / FORCE_UNLOCK / STOP 在此处理（真实硬件由 driver_rs485_dev
+  //   / 锁控 / 温控驱动执行）；ENTER_REMOTE / EXIT_REMOTE 由 state_mgr 处理并回 ACK。
+  //   ACK 走 /cmd/ack，service_cloud_comm 双订阅 /cmd/ack + /cloud/ack 统一接收。
+  // -------------------------------------------------------------------------
+  void on_device(const DeviceCommand::SharedPtr msg) {
+    using D = DeviceCommand;
+    const std::string & ack_id = msg->header.msg_id;
+    if (msg->command == D::CMD_SET_TEMPERATURE) {
+      RCLCPP_INFO(this->get_logger(),
+                  "device SET_TEMPERATURE target=%s module=%s temp=%.1f unit=%u (simulated OK)",
+                  msg->target.c_str(), msg->module_id.c_str(),
+                  msg->target_temp, msg->unit);
+      publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
+                  CommandAck::QR_NONE, false);
+    } else if (msg->command == D::CMD_FORCE_UNLOCK) {
+      RCLCPP_INFO(this->get_logger(),
+                  "device FORCE_UNLOCK target=%s module=%s (simulated OK)",
+                  msg->target.c_str(), msg->module_id.c_str());
+      publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
+                  CommandAck::QR_NONE, false);
+    } else if (msg->command == D::CMD_STOP) {
+      // 停止当前制作：模拟环境记日志并回执；真实环境由驱动停止外设 + 账本收尾。
+      RCLCPP_INFO(this->get_logger(), "device STOP (simulated OK): ack current production stop");
+      publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
+                  CommandAck::QR_NONE, false);
+    }
+    // CMD_ENTER_REMOTE / CMD_EXIT_REMOTE 由 state_mgr 消费并回 ACK，此处忽略。
+  }
+
   // 执行器时间驱动
   void executor_tick() { executor_->tick(now_ms()); }
 
@@ -381,13 +463,16 @@ class OrderTaskNode : public rclcpp::Node {
 
   rclcpp::Publisher<CommandAck>::SharedPtr pub_ack_;
   rclcpp::Publisher<TaskEvent>::SharedPtr pub_event_;
+  rclcpp::Publisher<RfidInventory>::SharedPtr pub_rfid_;
   rclcpp::Subscription<OrderCommand>::SharedPtr sub_order_;
   rclcpp::Subscription<OrderCancel>::SharedPtr sub_cancel_;
   rclcpp::Subscription<TaskQuery>::SharedPtr sub_query_;
   rclcpp::Subscription<LocalOrderStart>::SharedPtr sub_local_start_;
   rclcpp::Subscription<LocalOrderCancel>::SharedPtr sub_local_cancel_;
+  rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_;
   rclcpp::Client<StateGet>::SharedPtr cli_get_;
   rclcpp::Client<StateSet>::SharedPtr cli_set_;
+  rclcpp::Node::SharedPtr svc_node_;  // 独立节点，专用于同步服务调用（见构造函数注释）
   rclcpp::TimerBase::SharedPtr exec_timer_;
 };
 

@@ -208,6 +208,13 @@ void StateMachine::set_critical_drivers(const std::vector<std::string> & ids) {
   critical_drivers_ = ids;
 }
 
+void StateMachine::set_fault_auto_recover(bool enable, int64_t grace_ms) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  fault_auto_recover_ = enable;
+  fault_recover_grace_ms_ = grace_ms > 0 ? grace_ms : 3000;
+  fault_recover_since_ms_ = 0;
+}
+
 void StateMachine::mark_driver_ready(const std::string & driver_id) {
   std::lock_guard<std::mutex> lk(mtx_);
   ready_drivers_.insert(driver_id);
@@ -235,6 +242,31 @@ void StateMachine::tick(int64_t now_ms, int64_t timeout_ms,
                         int64_t self_check_deadline_ms) {
   using C = robot_msgs::msg::CartState;
   std::lock_guard<std::mutex> lk(mtx_);
+
+  // (A0) FAULT 自愈（仅 fault_auto_recover_ 开启，模拟联调用）：
+  //      进入 FAULT 后，若所有关键驱动心跳持续正常超过 grace_ms，则自动回 IDLE。
+  //      心跳再次丢失则重置计时，避免抖动期误自愈。生产环境此开关关闭。
+  if (state_ == C::STATE_FAULT && fault_auto_recover_) {
+    bool all_ok = !critical_drivers_.empty();
+    for (const auto & d : critical_drivers_) {
+      auto it = last_hb_.find(d);
+      if (it == last_hb_.end() || (now_ms - it->second) > timeout_ms) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
+      if (fault_recover_since_ms_ == 0) {
+        fault_recover_since_ms_ = now_ms;
+      } else if (now_ms - fault_recover_since_ms_ >= fault_recover_grace_ms_) {
+        fault_recover_since_ms_ = 0;
+        set_state_unlocked(C::STATE_IDLE, "心跳恢复正常，故障自愈（模拟模式）");
+        return;
+      }
+    } else {
+      fault_recover_since_ms_ = 0;  // 心跳又丢了，重置连续正常计时
+    }
+  }
 
   // (A) 心跳看门狗：任意关键驱动超过 timeout_ms 未刷新 → 强制 FAULT
   //     注意：INIT 态是驱动启动预热期，不在这里判丢心跳（否则驱动尚未起帧就误报故障），

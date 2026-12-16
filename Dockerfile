@@ -87,7 +87,9 @@ RUN sed -i -e 's|archive.ubuntu.com|mirrors.ustc.edu.cn|g' \
     libcurl4 \
     libssl3 \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && find /etc -name '*.dpkg-old' -delete -o -name '*.dpkg-dist' -delete \
+    && echo "cleaned dpkg backup files (avoid overlay2 checksum corruption)"
 
 # 从 builder 拷全套 paho-mqtt 运行库（静态库不拷，只拷 .so 动态库）
 # 注意：必须整套拷，不能只拷 C++ 封装 —— C 基础库 (mqtt3a / mqtt3c / mqtt3as / mqtt3cs)

@@ -85,6 +85,12 @@ class StateMachine {
   // 配置自检/心跳的关键驱动集合（默认 chassis + bms；gps 可选）
   void set_critical_drivers(const std::vector<std::string> & ids);
 
+  // FAULT 自愈配置（模拟模式专用）：
+  //   enable=false（生产默认）→ 进入 FAULT 后不自动恢复，需人工 /state/set 复位（安全）
+  //   enable=true（模拟联调） → 所有关键驱动心跳持续正常超过 grace_ms 后，自动 FAULT→IDLE，
+  //                              避免 DDS 偶发抖动误判后卡死，影响云端联调体验
+  void set_fault_auto_recover(bool enable, int64_t grace_ms);
+
   // ---- 远控运动仲裁（协议 2.2.4 cmd/motion / 架构 §6.9）----
   // ENTER_REMOTE 成功进入 REMOTE_DRIVE 后登记活动会话；EXIT_REMOTE 或
   // 状态离开 REMOTE_DRIVE 时清除。纯逻辑，时间由 node 注入。
@@ -120,6 +126,12 @@ class StateMachine {
   std::vector<std::string> critical_drivers_{DRV_CHASSIS, DRV_BMS};
   std::unordered_set<std::string> ready_drivers_;      // 已收到过至少一帧数据
   std::unordered_map<std::string, int64_t> last_hb_;   // 各驱动最后心跳时间（UTC ms）
+
+  // FAULT 自愈（模拟模式）：fault_recover_since_ms_ 记录 FAULT 下心跳连续正常的起始时刻，
+  // 0 表示尚未连续正常；心跳再次丢失则重置为 0。持续正常超过 grace 才自愈。
+  bool fault_auto_recover_{false};
+  int64_t fault_recover_grace_ms_{3000};
+  int64_t fault_recover_since_ms_{0};
 
   // 远控会话与运动仲裁状态（协议 2.2.4）
   std::string active_session_id_;    // ENTER_REMOTE 登记的活动会话；空=无活动远控

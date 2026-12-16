@@ -127,6 +127,11 @@ public:
     sub_cloud_ack_ = this->create_subscription<robot_msgs::msg::CommandAck>(
       "/cloud/ack", 10,
       std::bind(&MqttCloudBridge::cloud_ack_callback, this, std::placeholders::_1));
+    // 兼容：app_order_task 当前把 cmd/ack 发到 /cmd/ack（与上行惯例 /cloud/ack 并存），
+    // 双订阅确保订单/取消/查询/设备命令的 ACK 都能到达云端；后续统一命名后可删其一。
+    sub_cmd_ack_ = this->create_subscription<robot_msgs::msg::CommandAck>(
+      "/cmd/ack", 10,
+      std::bind(&MqttCloudBridge::cloud_ack_callback, this, std::placeholders::_1));
     // task/event 与内网 local/task/event 同构（协议 3.2.2），业务节点只发一份
     // 到 /task/event，云端桥与内网桥各订阅一份分别转发，避免双写漂移。
     sub_cloud_task_event_ = this->create_subscription<robot_msgs::msg::TaskEvent>(
@@ -476,6 +481,7 @@ private:
   rclcpp::Publisher<robot_msgs::msg::TimeSyncResponse>::SharedPtr pub_time_resp_;
 
   rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cloud_ack_;
+  rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cmd_ack_;
   rclcpp::Subscription<robot_msgs::msg::TaskEvent>::SharedPtr sub_cloud_task_event_;
   rclcpp::Subscription<robot_msgs::msg::CartState>::SharedPtr sub_cloud_state_;
   rclcpp::Subscription<robot_msgs::msg::RfidInventory>::SharedPtr sub_cloud_rfid_;

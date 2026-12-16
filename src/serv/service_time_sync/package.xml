@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>service_time_sync</name>
+  <version>0.1.0</version>
+  <description>车端时间同步 Agent（协议 2.2.7/2.2.8）：主动上行 cmd/time_sync_req，消费 cmd/time_sync_resp 计算时钟 offset/delay（模拟模式仅记录不修改系统时钟）</description>
+  <maintainer email="roto@example.com">roto</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>robot_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

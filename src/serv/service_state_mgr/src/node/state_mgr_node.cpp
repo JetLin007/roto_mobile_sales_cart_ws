@@ -26,9 +26,14 @@
 #include "robot_msgs/msg/chassis_status.hpp"
 #include "robot_msgs/msg/geo_location.hpp"
 #include "robot_msgs/msg/local_ui_status.hpp"
+#include "robot_msgs/msg/command_ack.hpp"
 #include "robot_msgs/msg/device_command.hpp"
 #include "robot_msgs/msg/motion_command.hpp"
 #include "robot_msgs/msg/cmd_vel.hpp"
+#include "robot_msgs/msg/inventory_module.hpp"
+#include "robot_msgs/msg/peripheral_health.hpp"
+#include "robot_msgs/msg/peripheral_material.hpp"
+#include "robot_msgs/msg/sku_stock.hpp"
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 
@@ -47,6 +52,7 @@ using robot_msgs::msg::ChassisMode;
 using robot_msgs::msg::ChassisStatus;
 using robot_msgs::msg::GeoLocation;
 using robot_msgs::msg::LocalUiStatus;
+using robot_msgs::msg::CommandAck;
 using robot_msgs::msg::DeviceCommand;
 using robot_msgs::msg::MotionCommand;
 using robot_msgs::msg::CmdVel;
@@ -63,6 +69,8 @@ class StateMgrNode : public rclcpp::Node {
     this->declare_parameter("heartbeat_timeout_ms", 1500); // 关键驱动心跳超时阈值
     this->declare_parameter("self_check_timeout_ms", 15000); // INIT 自检截止时间
     this->declare_parameter("react_to_critical_alarm", true); // 收到 CRITICAL 告警是否自动降级 FAULT
+    this->declare_parameter("fault_auto_recover", false); // 模拟模式：FAULT 后心跳恢复自动自愈（生产关闭，需人工复位）
+    this->declare_parameter("fault_auto_recover_grace_ms", 3000); // 自愈前心跳需持续正常的时长(ms)
     this->declare_parameter("critical_drivers",
                             std::vector<std::string>{"chassis", "bms"});
     this->declare_parameter("motion_watchdog_ms", 500); // 远控无有效帧超此时长 → 强制停车（协议 2.2.4）
@@ -74,6 +82,8 @@ class StateMgrNode : public rclcpp::Node {
     react_to_critical_alarm_ = this->get_parameter("react_to_critical_alarm").as_bool();
     motion_watchdog_ms_ = static_cast<int64_t>(this->get_parameter("motion_watchdog_ms").as_int());
     core_.set_critical_drivers(this->get_parameter("critical_drivers").as_string_array());
+    core_.set_fault_auto_recover(this->get_parameter("fault_auto_recover").as_bool(),
+                                 static_cast<int64_t>(this->get_parameter("fault_auto_recover_grace_ms").as_int()));
 
     // ---- 发布者 ----
     // /cloud/state：权威状态上报 → service_cloud_comm 转 MQTT state/report
@@ -82,6 +92,8 @@ class StateMgrNode : public rclcpp::Node {
     pub_local_status_ = this->create_publisher<LocalUiStatus>("/local/cart/status", 10);
     // /cmd_vel：远控运动仲裁输出 + 会话结束/看门狗强制停车（安全兜底；唯一云端运动出口）
     pub_cmd_vel_ = this->create_publisher<CmdVel>("/cmd_vel", 10);
+    // /cloud/ack：cmd/device（ENTER/EXIT_REMOTE）的命令回执 → service_cloud_comm 转 cmd/ack
+    pub_cloud_ack_ = this->create_publisher<CommandAck>("/cloud/ack", 10);
 
     // ---- 订阅者（驱动心跳 + 遥测快照）----
     // 三个底盘 topic 都映射到同一个关键驱动 "chassis"，任一帧到达即刷新心跳
@@ -220,6 +232,9 @@ class StateMgrNode : public rclcpp::Node {
       if (r.accepted) {
         core_.remote_enter(msg->control_session_id, now);
         publish_snapshot();
+        publish_device_ack(msg->header.msg_id, CommandAck::ACK_SUCCESS);
+      } else {
+        publish_device_ack(msg->header.msg_id, CommandAck::ACK_FAILED, r.message);
       }
     } else if (msg->command == D::CMD_EXIT_REMOTE) {
       auto r = core_.request_transition(
@@ -230,7 +245,29 @@ class StateMgrNode : public rclcpp::Node {
       RCLCPP_INFO(this->get_logger(), "EXIT_REMOTE -> IDLE %s: %s",
                   r.accepted ? "OK" : "REJECTED", r.message.c_str());
       publish_snapshot();
+      // EXIT_REMOTE 即使转移被拒也清会话/停车（安全兜底），故一律回 SUCCESS
+      publish_device_ack(msg->header.msg_id, CommandAck::ACK_SUCCESS);
     }
+    // SET_TEMPERATURE / FORCE_UNLOCK / STOP 由 app_order_task 消费并回 ACK。
+  }
+
+  // cmd/device 命令回执（协议 2.2.11）：仅 ENTER/EXIT_REMOTE 在此发；其余 device
+  // 命令的 ACK 由 app_order_task 发到 /cmd/ack，云端桥双订阅统一接收。
+  void publish_device_ack(const std::string & ack_msg_id, uint8_t status,
+                          const std::string & error_code = "") {
+    CommandAck a;
+    a.header.msg_id = cart_id_ + "-device-ack-" + std::to_string(++msg_seq_);
+    a.header.timestamp_ms = now_ms();
+    a.header.protocol_version = "1.3";
+    a.header.cart_id = cart_id_;
+    a.ack_msg_id = ack_msg_id;
+    a.ack_topic = "cmd/device";
+    a.status = status;
+    a.error_code = error_code;
+    a.query_result = CommandAck::QR_NONE;
+    a.retryable = false;
+    a.unexecuted = false;
+    pub_cloud_ack_->publish(a);
   }
 
   // 远控运动指令（协议 2.2.4 cmd/motion）：先过 core 门禁（REMOTE_DRIVE +
@@ -349,6 +386,59 @@ class StateMgrNode : public rclcpp::Node {
   // -------------------------------------------------------------------------
   // 周期发布：聚合 CartState → /cloud/state；派生 LocalUiStatus → /local/cart/status
   // -------------------------------------------------------------------------
+  // ---- 模拟库存/外设（Phase 3 云端联调用，真实硬件接入后替换为驱动数据）----
+  static std::vector<robot_msgs::msg::InventoryModule> build_mock_inventory() {
+    using robot_msgs::msg::InventoryModule;
+    using robot_msgs::msg::PeripheralMaterial;
+    using robot_msgs::msg::SkuStock;
+    std::vector<InventoryModule> inv;
+
+    auto make_material = [](const std::string & id, uint32_t qty,
+                            const std::string & unit, uint8_t src) {
+      PeripheralMaterial m;
+      m.material_id = id; m.qty = qty; m.unit = unit; m.source = src;
+      return m;
+    };
+    auto make_sku = [](const std::string & sku, uint32_t qty, uint8_t src) {
+      SkuStock s; s.sku = sku; s.qty = qty; s.source = src; return s;
+    };
+
+    InventoryModule coffee;
+    coffee.module_id = "COFFEE-01";
+    coffee.materials = {
+        make_material("BEANS", 1200, "g", PeripheralMaterial::SOURCE_SENSOR),
+        make_material("WATER", 8000, "ml", PeripheralMaterial::SOURCE_SENSOR),
+        make_material("MILK", 2000, "ml", PeripheralMaterial::SOURCE_SENSOR)};
+    coffee.temperature = 85.0f;
+    coffee.door_status = "CLOSED";
+    coffee.online = true;
+    coffee.sku_stock = {make_sku("LATTE", 40, SkuStock::SOURCE_ESTIMATED),
+                        make_sku("AMERICANO", 60, SkuStock::SOURCE_ESTIMATED)};
+    inv.push_back(coffee);
+
+    InventoryModule merch;
+    merch.module_id = "MERCH-01";
+    merch.materials = {make_material("CANS", 120, "pcs", PeripheralMaterial::SOURCE_RFID)};
+    merch.temperature = 4.0f;
+    merch.door_status = "CLOSED";
+    merch.online = true;
+    merch.sku_stock = {make_sku("COLA-330", 36, SkuStock::SOURCE_RFID),
+                       make_sku("PEPSI-330", 24, SkuStock::SOURCE_RFID)};
+    inv.push_back(merch);
+    return inv;
+  }
+
+  static std::vector<robot_msgs::msg::PeripheralHealth> build_mock_peripherals() {
+    using robot_msgs::msg::PeripheralHealth;
+    std::vector<PeripheralHealth> ph;
+    for (const char * id : {"INVERTER-01", "VOICE-01", "VOICE-02",
+                            "ICE-01", "LIGHT-01", "DISPLAY-01"}) {
+      PeripheralHealth p; p.module_id = id; p.online = true;
+      ph.push_back(p);
+    }
+    return ph;
+  }
+
   void publish_snapshot() {
     std::lock_guard<std::mutex> lk(snap_mutex_);
     const int64_t now = now_ms();
@@ -367,8 +457,10 @@ class StateMgrNode : public rclcpp::Node {
     s.chassis.online = latest_chassis_.online;
     s.chassis.estop = latest_chassis_.estop;
     s.chassis.fault_code = latest_chassis_.fault_code;
-    // inventory[] / peripherals[] 留空：库存来源于 driver_rs485_dev 与 RFID 盘点节点，
-    // Phase 3 接入后由对应节点填充并经本节点聚合（或直接发 /cloud/state 上层字段）。
+    // inventory[] / peripherals[]：当前为模拟数据（无外设时向云端展示完整结构）；
+    // 真实硬件接入后由 driver_rs485_dev / RFID 盘点节点提供，替换 build_mock_* 即可。
+    s.inventory = build_mock_inventory();
+    s.peripherals = build_mock_peripherals();
     pub_cloud_state_->publish(s);
 
     // ---- /local/cart/status：APK 精简状态（OFFLINE 不发，LocalUiStatus 无此态）----
@@ -464,6 +556,7 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
   rclcpp::Subscription<CmdVel>::SharedPtr sub_remote_;
   rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_vel_;
+  rclcpp::Publisher<CommandAck>::SharedPtr pub_cloud_ack_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::TimerBase::SharedPtr publish_timer_;

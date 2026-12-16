@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>driver_bms_sim</name>
+  <version>0.1.0</version>
+  <description>BMS 模拟节点：无真实电池时发布逼真假 /battery/status，供 state_mgr 自检与 state/report 填充使用（云端联调模拟模式）</description>
+  <maintainer email="roto@example.com">roto</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>robot_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
