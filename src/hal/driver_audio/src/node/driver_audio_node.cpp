@@ -111,8 +111,8 @@ core::VoiceLibraryDevice from_ros_device(const VoiceLibraryDevice & m) {
   core::VoiceLibraryDevice d;
   d.device_index = m.device_index;
   d.name = m.name;
-  d.port = m.port;
-  d.baudrate = m.baudrate;
+  d.port = m.port;  // 实际由 dispatch 用 device_index_to_port 覆盖
+  d.baudrate = 9600;  // BY-E001 固定，云端不可改
   d.default_speaker = m.default_speaker;
   d.default_volume = m.default_volume;
   d.timeout = m.timeout;
@@ -237,7 +237,7 @@ class DriverAudioNode : public rclcpp::Node {
         RCLCPP_INFO(logger, "[dev%d] %s", idx, s.c_str());
       };
       tts->set_logger(log);
-      tts->open(device_index_to_port(d.device_index), d.baudrate, static_cast<double>(d.timeout), dry_run);
+      tts->open(device_index_to_port(d.device_index), 9600, static_cast<double>(d.timeout), dry_run);
       tts_map_.emplace(d.device_index, tts);
     }
   }

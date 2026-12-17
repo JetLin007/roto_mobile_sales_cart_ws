@@ -560,10 +560,7 @@ bool decode_voice_library_command(const json & j, const std::string & cart_id,
     auto nm_it = p.find("name");
     if (nm_it != p.end() && !nm_it->is_null() && nm_it->is_string())
       out2.name = nm_it->get<std::string>();
-    // port 是硬件固定映射（device_index→cart_485_port(idx+2)），云端不可配置
-    auto ba_it = p.find("baudrate");
-    if (ba_it != p.end() && !ba_it->is_null() && ba_it->is_number_integer())
-      out2.baudrate = static_cast<uint32_t>(ba_it->get<int64_t>());
+    // port / baudrate 是硬件固定映射（port=device_index→cart_485_port(idx+2)，baudrate=9600），云端不可配置
     auto sp_it = p.find("default_speaker");
     if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer())
       out2.default_speaker = static_cast<int32_t>(sp_it->get<int64_t>());
@@ -874,8 +871,7 @@ json encode_voice_library_report(const robot_msgs::msg::VoiceLibraryReport & r) 
     json dj;
     dj["device_index"] = d.device_index;
     dj["name"] = str_or_null(d.name);
-    // port 硬编码映射，不上报云端
-    dj["baudrate"] = d.baudrate;
+    // port / baudrate 硬编码映射，不上报云端
     dj["default_speaker"] = d.default_speaker;
     dj["default_volume"] = d.default_volume;
     dj["timeout"] = d.timeout;
