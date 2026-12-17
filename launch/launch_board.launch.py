@@ -70,6 +70,9 @@ def generate_launch_description():
                  'output_topic': LaunchConfiguration('remote_output_topic'),
                  'cart_id': 'cart-0000001',
              }]),
+        # 语音播报：RS485 BY-E001；dry_run=false，串口打开失败会抛错告警
+        Node(package='driver_audio', executable='driver_audio_node', name='driver_audio',
+             parameters=[{'dry_run': False}]),
 
         # ---- Service 层 ----
         # state_mgr：整车状态机 + 指令仲裁（/remote/cmd RC > /motion/command CLOUD

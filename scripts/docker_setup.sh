@@ -28,6 +28,7 @@
 
 #Rebuild
 cd /data/workspace/roto_mobile_sales_cart_ws
+mkdir -p /data/workspace/roto_mobile_sales_cart_ws/data/voice
 docker build -t roto-builder-fixed -f Dockerfile .
 docker stop roto-builder && docker rm roto-builder
 docker run -d --name roto-builder --network host --privileged \
@@ -35,6 +36,7 @@ docker run -d --name roto-builder --network host --privileged \
   -v /dev:/dev \
   -v /data/workspace/roto_mobile_sales_cart_ws:/ws \
   -v /opt/roto_ws/data/ota:/opt/roto_ws/data/ota \
+  -v /data/workspace/roto_mobile_sales_cart_ws/data/voice:/opt/roto_ws/data/voice \
   -v /etc/localtime:/etc/localtime:ro roto-builder-fixed \
   bash -c "source /opt/ros/humble/setup.bash && source install/setup.bash && ros2 launch /opt/roto_ws/launch/launch_board_sim.launch.py"
 # 默认启动 launch_board_sim（全模拟模式，不接外设，用于云端联调）。

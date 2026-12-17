@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libssl-dev \
     libcurl4-openssl-dev \
+    libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # third_party 只在 paho 版本变动时才需要重编
@@ -87,6 +88,7 @@ RUN sed -i -e 's|archive.ubuntu.com|mirrors.ustc.edu.cn|g' \
     libcurl4 \
     libssl3 \
     ca-certificates \
+    libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/* \
     && find /etc -name '*.dpkg-old' -delete -o -name '*.dpkg-dist' -delete \
     && echo "cleaned dpkg backup files (avoid overlay2 checksum corruption)"
@@ -108,6 +110,8 @@ COPY scripts/cart_ota_agent.py ./scripts/
 
 # OTA 握手目录（宿主通过 docker -v 挂载对齐）
 RUN mkdir -p /opt/roto_ws/data/ota /opt/roto_ws/data/ota/cache
+# driver_audio 语音 SQLite 持久化目录（宿主挂载对齐）
+RUN mkdir -p /opt/roto_ws/data/voice
 
 # 显式 source 底层 ROS 环境 + 工作空间，启动板端 launch（不含 sim 工具）
 CMD [ "bash", "-c", "source /opt/ros/humble/setup.bash && source install/setup.bash && ros2 launch /opt/roto_ws/launch/launch_board.launch.py" ]

@@ -23,6 +23,8 @@
 #include "robot_msgs/msg/local_order_start.hpp"
 #include "robot_msgs/msg/local_order_cancel.hpp"
 #include "robot_msgs/msg/local_ui_heartbeat.hpp"
+#include "robot_msgs/msg/voice_library_command.hpp"
+#include "robot_msgs/msg/voice_library_report.hpp"
 
 namespace service_cloud_comm {
 namespace core {
@@ -65,6 +67,10 @@ bool decode_device_command(const nlohmann::json & j, const std::string & cart_id
 bool decode_voice_command(const nlohmann::json & j, const std::string & cart_id,
                           robot_msgs::msg::VoicePlay & out, std::string & err);
 
+// cmd/voice_config 下行：语音库 CRUD + 设备管理（8 种大写 action）
+bool decode_voice_library_command(const nlohmann::json & j, const std::string & cart_id,
+                                  robot_msgs::msg::VoiceLibraryCommand & out, std::string & err);
+
 bool decode_config_update(const nlohmann::json & j, const std::string & cart_id,
                           robot_msgs::msg::ConfigUpdate & out, std::string & err);
 
@@ -88,6 +94,9 @@ nlohmann::json encode_rfid_inventory(const robot_msgs::msg::RfidInventory & r);
 nlohmann::json encode_alarm_event(const robot_msgs::msg::AlarmEvent & a);
 
 nlohmann::json encode_time_sync_request(const robot_msgs::msg::TimeSyncRequest & r);
+
+// voice/library 上行：车端语音库全量上报（devices[] + items[]）
+nlohmann::json encode_voice_library_report(const robot_msgs::msg::VoiceLibraryReport & r);
 
 // =============================================================================
 // 局域网协议编解码（协议 v1.3 §3 六条 local/* 主题）

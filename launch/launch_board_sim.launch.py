@@ -73,6 +73,9 @@ def generate_launch_description():
         # sim_bms_fault:=true 时轮换模拟 6 种 BMS 保护故障，供验证 alarm/notify 链路。
         Node(package='driver_bms_sim', executable='driver_bms_sim', name='driver_bms',
              parameters=[{'sim_bms_fault_enabled': LaunchConfiguration('sim_bms_fault')}]),
+        # 语音播报：sim 模式无 RS485 硬件，dry_run=true 只打日志验证查库/拼装逻辑
+        Node(package='driver_audio', executable='driver_audio_node', name='driver_audio',
+             parameters=[{'dry_run': True}]),
 
         # ---- Service 层 ----
         # state_mgr：整车状态机 + 指令仲裁 + /state/get|set 服务端

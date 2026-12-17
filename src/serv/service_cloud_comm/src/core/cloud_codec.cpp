@@ -482,7 +482,151 @@ bool decode_voice_command(const json & j, const std::string & cart_id,
   // volume / speaker：可选，0 表示未设置（车端 driver_audio 用默认）
   out.volume = static_cast<uint8_t>(opt_i64(j, "volume", 0));
   out.speaker = static_cast<int32_t>(opt_i64(j, "speaker", 0));
+  // device_index：可选，双语音设备路由；缺失默认 0（旧单设备行为兼容）
+  out.device_index = static_cast<uint8_t>(opt_i64(j, "device_index", 0));
   out.audio_uri.clear();
+  fill_header(out.header, msg_id, ts, cart_id);
+  return true;
+}
+
+// =============================================================================
+// cmd/voice_config — 语音库 CRUD + 设备管理（8 种大写 action，协议 §2.2.5.5）
+// =============================================================================
+bool decode_voice_library_command(const json & j, const std::string & cart_id,
+                                  robot_msgs::msg::VoiceLibraryCommand & out,
+                                  std::string & err) {
+  using V = robot_msgs::msg::VoiceLibraryCommand;
+  using Item = robot_msgs::msg::VoiceLibraryItem;
+  using Dev = robot_msgs::msg::VoiceLibraryDevice;
+
+  if (!is_obj(j, err)) return false;
+  std::string msg_id; int64_t ts = 0;
+  if (!get_str(j, "msg_id", msg_id, err)) return false;
+  if (!get_i64(j, "timestamp", ts, err)) return false;
+  std::string action;
+  if (!get_str(j, "action", action, err)) return false;
+
+  // ---- action → msg 常量映射 ----
+  auto & m = out;
+  if      (action == V::ACTION_QUERY)         m.action = V::ACTION_QUERY;
+  else if (action == V::ACTION_ADD)           m.action = V::ACTION_ADD;
+  else if (action == V::ACTION_UPDATE)        m.action = V::ACTION_UPDATE;
+  else if (action == V::ACTION_DELETE)        m.action = V::ACTION_DELETE;
+  else if (action == V::ACTION_REPLACE)       m.action = V::ACTION_REPLACE;
+  else if (action == V::ACTION_ADD_DEVICE)    m.action = V::ACTION_ADD_DEVICE;
+  else if (action == V::ACTION_UPDATE_DEVICE)  m.action = V::ACTION_UPDATE_DEVICE;
+  else if (action == V::ACTION_DELETE_DEVICE)  m.action = V::ACTION_DELETE_DEVICE;
+  else { err = "invalid action: " + action; return false; }
+
+  m.operator_id = opt_str(j, "operator_id");
+  m.device_index = static_cast<uint8_t>(opt_i64(j, "device_index", 0));
+
+  // ---- 解析 item（ADD/UPDATE/DELETE）----
+  auto parse_item = [](const json & p, std::string & e, Item & out2) -> bool {
+    if (!p.is_object()) { e = "item not object"; return false; }
+    auto it_id = p.find("id");
+    if (it_id != p.end() && !it_id->is_null() && it_id->is_number_integer())
+      out2.id = it_id->get<int>();
+    auto di_it = p.find("device_index");
+    if (di_it != p.end() && !di_it->is_null() && di_it->is_number_integer())
+      out2.device_index = static_cast<uint8_t>(di_it->get<int64_t>());
+    auto sc_it = p.find("scene");
+    if (sc_it != p.end() && !sc_it->is_null() && sc_it->is_string())
+      out2.scene = sc_it->get<std::string>();
+    auto tx_it = p.find("text");
+    if (tx_it != p.end() && !tx_it->is_null() && tx_it->is_string())
+      out2.text = tx_it->get<std::string>();
+    auto sp_it = p.find("speaker");
+    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer())
+      out2.speaker = static_cast<int32_t>(sp_it->get<int64_t>());
+    auto vo_it = p.find("volume");
+    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer())
+      out2.volume = static_cast<uint8_t>(vo_it->get<int64_t>());
+    auto en_it = p.find("enabled");
+    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean())
+      out2.enabled = en_it->get<bool>();
+    auto so_it = p.find("sort_order");
+    if (so_it != p.end() && !so_it->is_null() && so_it->is_number_integer())
+      out2.sort_order = static_cast<int32_t>(so_it->get<int64_t>());
+    return true;
+  };
+
+  // ---- 解析 device（ADD_DEVICE/UPDATE_DEVICE/DELETE_DEVICE）----
+  auto parse_device = [](const json & p, std::string & e, Dev & out2) -> bool {
+    if (!p.is_object()) { e = "device not object"; return false; }
+    auto di_it = p.find("device_index");
+    if (di_it != p.end() && !di_it->is_null() && di_it->is_number_integer())
+      out2.device_index = static_cast<uint8_t>(di_it->get<int64_t>());
+    auto nm_it = p.find("name");
+    if (nm_it != p.end() && !nm_it->is_null() && nm_it->is_string())
+      out2.name = nm_it->get<std::string>();
+    // port 是硬件固定映射（device_index→cart_485_port(idx+2)），云端不可配置
+    auto ba_it = p.find("baudrate");
+    if (ba_it != p.end() && !ba_it->is_null() && ba_it->is_number_integer())
+      out2.baudrate = static_cast<uint32_t>(ba_it->get<int64_t>());
+    auto sp_it = p.find("default_speaker");
+    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer())
+      out2.default_speaker = static_cast<int32_t>(sp_it->get<int64_t>());
+    auto vo_it = p.find("default_volume");
+    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer())
+      out2.default_volume = static_cast<uint8_t>(vo_it->get<int64_t>());
+    auto tm_it = p.find("timeout");
+    if (tm_it != p.end() && !tm_it->is_null() && tm_it->is_number())
+      out2.timeout = tm_it->get<float>();
+    auto im_it = p.find("inter_msg_ms");
+    if (im_it != p.end() && !im_it->is_null() && im_it->is_number_integer())
+      out2.inter_msg_ms = static_cast<int32_t>(im_it->get<int64_t>());
+    auto en_it = p.find("enabled");
+    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean())
+      out2.enabled = en_it->get<bool>();
+    return true;
+  };
+
+  // ---- 按 action 解析 payload（action 是 string，不能 switch）----
+  if (m.action == V::ACTION_ADD) {
+    auto pit = j.find("item");
+    if (pit == j.end() || pit->is_null()) { err = "ADD: missing item"; return false; }
+    Item it; if (!parse_item(*pit, err, it)) return false;
+    if (it.scene.empty() || it.text.empty()) { err = "ADD: item.scene/text required"; return false; }
+    out.item = it;
+  } else if (m.action == V::ACTION_UPDATE) {
+    auto pit = j.find("item");
+    if (pit == j.end() || pit->is_null()) { err = "UPDATE: missing item"; return false; }
+    Item it; if (!parse_item(*pit, err, it)) return false;
+    if (it.id <= 0) { err = "UPDATE: item.id required"; return false; }
+    out.item = it;
+  } else if (m.action == V::ACTION_DELETE) {
+    auto pit = j.find("item");
+    if (pit == j.end() || pit->is_null()) { err = "DELETE: missing item"; return false; }
+    Item it; if (!parse_item(*pit, err, it)) return false;
+    if (it.id <= 0) { err = "DELETE: item.id required"; return false; }
+    out.item = it;
+  } else if (m.action == V::ACTION_REPLACE) {
+    auto ait = j.find("items");
+    if (ait == j.end() || ait->is_null() || !ait->is_array()) {
+      err = "REPLACE: items[] required (even empty)"; return false;
+    }
+    for (const auto & e : *ait) {
+      Item it; if (!parse_item(e, err, it)) return false;
+      out.items.push_back(std::move(it));
+    }
+  } else if (m.action == V::ACTION_ADD_DEVICE) {
+    auto dit = j.find("device");
+    if (dit == j.end() || dit->is_null()) { err = "ADD_DEVICE: missing device"; return false; }
+    Dev d; if (!parse_device(*dit, err, d)) return false;
+    out.device = d;
+  } else if (m.action == V::ACTION_UPDATE_DEVICE) { auto dit = j.find("device");
+    if (dit == j.end() || dit->is_null()) { err = "UPDATE_DEVICE: missing device"; return false; }
+    Dev d; if (!parse_device(*dit, err, d)) return false;
+    out.device = d;
+  } else if (m.action == V::ACTION_DELETE_DEVICE) {
+    auto dit = j.find("device");
+    if (dit == j.end() || dit->is_null()) { err = "DELETE_DEVICE: missing device"; return false; }
+    Dev d; if (!parse_device(*dit, err, d)) return false;
+    out.device = d;
+  }
+  // ACTION_QUERY 无额外字段，无需解析
+
   fill_header(out.header, msg_id, ts, cart_id);
   return true;
 }
@@ -714,6 +858,45 @@ json encode_time_sync_request(const robot_msgs::msg::TimeSyncRequest & r) {
   json j;
   j["msg_id"] = r.header.msg_id;
   j["t1"] = r.t1;
+  return j;
+}
+
+// ===========================================================================
+// voice/library 上行：车端语音库全量上报（devices[] + items[]，协议 §3.3.4）
+// ===========================================================================
+json encode_voice_library_report(const robot_msgs::msg::VoiceLibraryReport & r) {
+  json j;
+  j["msg_id"] = r.header.msg_id;
+  j["timestamp"] = r.header.timestamp_ms;
+  j["cart_id"] = r.header.cart_id;
+  j["devices"] = json::array();
+  for (const auto & d : r.devices) {
+    json dj;
+    dj["device_index"] = d.device_index;
+    dj["name"] = str_or_null(d.name);
+    // port 硬编码映射，不上报云端
+    dj["baudrate"] = d.baudrate;
+    dj["default_speaker"] = d.default_speaker;
+    dj["default_volume"] = d.default_volume;
+    dj["timeout"] = d.timeout;
+    dj["inter_msg_ms"] = d.inter_msg_ms;
+    dj["enabled"] = d.enabled;
+    j["devices"].push_back(std::move(dj));
+  }
+  j["items"] = json::array();
+  for (const auto & it : r.items) {
+    json ij;
+    ij["id"] = it.id;
+    ij["device_index"] = it.device_index;
+    ij["scene"] = it.scene;
+    ij["text"] = it.text;
+    ij["speaker"] = (it.speaker == 0) ? json(nullptr) : json(it.speaker);
+    ij["volume"] = (it.volume == 0) ? json(nullptr) : json(static_cast<int>(it.volume));
+    ij["enabled"] = it.enabled;
+    ij["sort_order"] = it.sort_order;
+    ij["updated_at"] = it.updated_at;
+    j["items"].push_back(std::move(ij));
+  }
   return j;
 }
 

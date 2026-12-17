@@ -81,6 +81,9 @@ public:
     this->declare_parameter("rfid_topic", "rfid/inventory");
     this->declare_parameter("alarm_notify_topic", "alarm/notify");
     this->declare_parameter("time_sync_req_topic", "cmd/time_sync_req");
+    // 语音库 CRUD 新 topic
+    this->declare_parameter("voice_config_topic", "cmd/voice_config");
+    this->declare_parameter("voice_library_topic", "voice/library");
     // 下行订阅 QoS：协议要求命令类 QoS1，运动类 QoS0；默认按协议，
     // 若联调 broker 对 QoS1 有兼容问题可整体下调为 0。
     this->declare_parameter("cloud_downlink_qos", 1);
@@ -118,6 +121,8 @@ public:
     rfid_topic_ = get_parameter("rfid_topic").as_string();
     alarm_notify_topic_ = get_parameter("alarm_notify_topic").as_string();
     time_sync_req_topic_ = get_parameter("time_sync_req_topic").as_string();
+    voice_config_topic_ = get_parameter("voice_config_topic").as_string();
+    voice_library_topic_ = get_parameter("voice_library_topic").as_string();
     downlink_qos_ = static_cast<int>(get_parameter("cloud_downlink_qos").as_int());
     motion_qos_ = static_cast<int>(get_parameter("motion_qos").as_int());
     uplink_qos_ = static_cast<int>(get_parameter("cloud_uplink_qos").as_int());
@@ -139,6 +144,8 @@ public:
     pub_config_ = this->create_publisher<robot_msgs::msg::ConfigUpdate>("/config/update", 10);
     pub_time_resp_ = this->create_publisher<robot_msgs::msg::TimeSyncResponse>("/time_sync/response", 10);
     pub_voice_ = this->create_publisher<robot_msgs::msg::VoicePlay>("/voice_play", 10);
+    pub_voice_config_cmd_ = this->create_publisher<robot_msgs::msg::VoiceLibraryCommand>(
+      "/voice/library/cmd", 10);
 
     // v1.3 上行：ROS 业务节点 → MQTT 云端
     sub_cloud_ack_ = this->create_subscription<robot_msgs::msg::CommandAck>(
@@ -166,6 +173,10 @@ public:
     sub_time_req_ = this->create_subscription<robot_msgs::msg::TimeSyncRequest>(
       "/cloud/time_sync_req", 10,
       std::bind(&MqttCloudBridge::time_sync_req_callback, this, std::placeholders::_1));
+    // voice/library 上行：driver_audio 发全量上报，bridge 转 MQTT
+    sub_voice_library_ = this->create_subscription<robot_msgs::msg::VoiceLibraryReport>(
+      "/voice/library/report", 10,
+      std::bind(&MqttCloudBridge::cloud_voice_library_callback, this, std::placeholders::_1));
 
     // 原始传感器订阅（用于 state/report 的过渡期遥测；Phase 2 service_state_mgr
     // 上线后将通过 /cloud/state 接管，届时本桥会自动停止本地拼装）
@@ -230,6 +241,7 @@ public:
         mqtt_client_->subscribe(voice_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(config_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(time_sync_resp_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(voice_config_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         RCLCPP_INFO(this->get_logger(),
                     "Cloud MQTT subscribed: OTA + v1.3 downlink (downlink_qos=%d, motion_qos=%d)",
                     downlink_qos_, motion_qos_);
@@ -339,34 +351,34 @@ private:
     std::string err;
     if (topic == order_topic_) {
       robot_msgs::msg::OrderCommand m;
-      if (!service_cloud_comm::core::decode_order_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_order_command(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_order_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/order forwarded: order=%s task=%s actions=%zu",
                   m.order_id.c_str(), m.task_id.c_str(), m.actions.size());
     } else if (topic == cancel_topic_) {
       robot_msgs::msg::OrderCancel m;
-      if (!service_cloud_comm::core::decode_order_cancel(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_order_cancel(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_cancel_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/cancel forwarded: task=%s actions=%zu",
                   m.task_id.c_str(), m.action_ids.size());
     } else if (topic == query_topic_) {
       robot_msgs::msg::TaskQuery m;
-      if (!service_cloud_comm::core::decode_task_query(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_task_query(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_query_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/query forwarded: task=%s", m.task_id.c_str());
     } else if (topic == motion_topic_) {
       robot_msgs::msg::MotionCommand m;
-      if (!service_cloud_comm::core::decode_motion_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_motion_command(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_motion_->publish(m);
     } else if (topic == device_topic_) {
       robot_msgs::msg::DeviceCommand m;
-      if (!service_cloud_comm::core::decode_device_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_device_command(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_device_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/device forwarded: target=%s module=%s cmd=%u",
                   m.target.c_str(), m.module_id.c_str(), m.command);
     } else if (topic == voice_topic_) {
       robot_msgs::msg::VoicePlay m;
-      if (!service_cloud_comm::core::decode_voice_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_voice_command(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_voice_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/voice forwarded: text='%s' priority=%u volume=%u speaker=%d",
                   m.text.c_str(), m.priority, m.volume, m.speaker);
@@ -380,15 +392,35 @@ private:
       ack.header.protocol_version = "1.3";
       ack.header.cart_id = device_id_;
       publish_mqtt(ack_topic_, service_cloud_comm::core::encode_command_ack(ack), uplink_qos_);
+    } else if (topic == voice_config_topic_) {
+      // 语音库 CRUD + 设备管理（8 种大写 action：QUERY/ADD/UPDATE/DELETE/REPLACE/ADD_DEVICE/UPDATE_DEVICE/DELETE_DEVICE）
+      robot_msgs::msg::VoiceLibraryCommand m;
+      if (!service_cloud_comm::core::decode_voice_library_command(j, device_id_, m, err)) {
+        // decode 失败必须回 ACK_FAILED，不能只打日志（reject 已补 ACK 路径）
+        reject(topic, err, j); return;
+      }
+      pub_voice_config_cmd_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/voice_config forwarded: action=%s dev=%u op=%s",
+                  m.action.c_str(), m.device_index, m.operator_id.c_str());
+      // 立即回 ACK_SUCCESS —— bridge 只负责转发到 ROS，不等待 driver_audio 处理结果
+      robot_msgs::msg::CommandAck ack;
+      ack.ack_msg_id = m.header.msg_id;
+      ack.ack_topic = "cmd/voice_config";
+      ack.status = robot_msgs::msg::CommandAck::ACK_SUCCESS;
+      ack.header.msg_id = gen_msg_id();
+      ack.header.timestamp_ms = now_ms();
+      ack.header.protocol_version = "1.3";
+      ack.header.cart_id = device_id_;
+      publish_mqtt(ack_topic_, service_cloud_comm::core::encode_command_ack(ack), uplink_qos_);
     } else if (topic == config_topic_) {
       robot_msgs::msg::ConfigUpdate m;
-      if (!service_cloud_comm::core::decode_config_update(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_config_update(j, device_id_, m, err)) { reject(topic, err, j); return; }
       pub_config_->publish(m);
       RCLCPP_INFO(this->get_logger(), "config/update forwarded: config=%s ver=%s action=%u",
                   m.config_id.c_str(), m.version.c_str(), m.action);
     } else if (topic == time_sync_resp_topic_) {
       robot_msgs::msg::TimeSyncResponse m;
-      if (!service_cloud_comm::core::decode_time_sync_response(j, device_id_, m, err)) { reject(topic, err); return; }
+      if (!service_cloud_comm::core::decode_time_sync_response(j, device_id_, m, err)) { reject(topic, err, j); return; }
       // 协议 2.2.8：t4 = 车端收到响应的瞬间
       m.t4 = now_ms();
       m.header.timestamp_ms = m.t4;
@@ -398,8 +430,31 @@ private:
     }
   }
 
-  void reject(const std::string & topic, const std::string & err) {
+  void reject(const std::string & topic, const std::string & err,
+             const nlohmann::json & j = nlohmann::json()) {
     RCLCPP_ERROR(this->get_logger(), "payload rejected on %s: %s", topic.c_str(), err.c_str());
+    // 关键修复：decode 失败必须回 ACK_FAILED，不能只打日志。
+    // 旧代码 reject 只 log 不 ACK，导致云端命令丢失、不重试。
+    try {
+      std::string msg_id;
+      auto mi = j.find("msg_id");
+      if (mi != j.end() && !mi->is_null()) msg_id = mi->get<std::string>();
+      if (!msg_id.empty()) {
+        robot_msgs::msg::CommandAck ack;
+        ack.ack_msg_id = msg_id;
+        ack.ack_topic = topic;
+        ack.status = robot_msgs::msg::CommandAck::ACK_FAILED;
+        ack.error_code = err;
+        ack.header.msg_id = gen_msg_id();
+        ack.header.timestamp_ms = now_ms();
+        ack.header.protocol_version = "1.3";
+        ack.header.cart_id = device_id_;
+        publish_mqtt(ack_topic_,
+                      service_cloud_comm::core::encode_command_ack(ack), uplink_qos_);
+      }
+    } catch (...) {
+      RCLCPP_WARN(this->get_logger(), "reject: ACK_FAILED send failed for topic %s", topic.c_str());
+    }
   }
 
   // =========================================================================
@@ -423,6 +478,11 @@ private:
       alarm_payload_queue_.push(std::move(payload));
     }
     alarm_queue_cv_.notify_one();
+  }
+  void cloud_voice_library_callback(const robot_msgs::msg::VoiceLibraryReport::SharedPtr msg) {
+    // driver_audio 发全量语音库上报 → bridge 转 MQTT voice/library
+    publish_mqtt(voice_library_topic_,
+                  service_cloud_comm::core::encode_voice_library_report(*msg), uplink_qos_);
   }
 
   // 告警限速发送线程：从队列取一条 → publish → sleep interval，循环。
@@ -564,6 +624,7 @@ private:
   std::string device_topic_, voice_topic_, config_topic_, time_sync_resp_topic_;
   std::string ack_topic_, task_event_topic_, state_report_topic_;
   std::string rfid_topic_, alarm_notify_topic_, time_sync_req_topic_;
+  std::string voice_config_topic_, voice_library_topic_;
 
   rclcpp::Publisher<robot_msgs::msg::OtaCommand>::SharedPtr pub_ota_cmd_;
   rclcpp::Subscription<robot_msgs::msg::OtaStatus>::SharedPtr sub_ota_status_;
@@ -576,6 +637,7 @@ private:
   rclcpp::Publisher<robot_msgs::msg::ConfigUpdate>::SharedPtr pub_config_;
   rclcpp::Publisher<robot_msgs::msg::TimeSyncResponse>::SharedPtr pub_time_resp_;
   rclcpp::Publisher<robot_msgs::msg::VoicePlay>::SharedPtr pub_voice_;
+  rclcpp::Publisher<robot_msgs::msg::VoiceLibraryCommand>::SharedPtr pub_voice_config_cmd_;
 
   rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cloud_ack_;
   rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cmd_ack_;
@@ -584,6 +646,7 @@ private:
   rclcpp::Subscription<robot_msgs::msg::RfidInventory>::SharedPtr sub_cloud_rfid_;
   rclcpp::Subscription<robot_msgs::msg::AlarmEvent>::SharedPtr sub_cloud_alarm_;
   rclcpp::Subscription<robot_msgs::msg::TimeSyncRequest>::SharedPtr sub_time_req_;
+  rclcpp::Subscription<robot_msgs::msg::VoiceLibraryReport>::SharedPtr sub_voice_library_;
 
   rclcpp::Subscription<robot_msgs::msg::BatteryStatus>::SharedPtr sub_bms_;
   rclcpp::Subscription<robot_msgs::msg::GeoLocation>::SharedPtr sub_gps_;

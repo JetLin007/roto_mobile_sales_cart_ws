@@ -13,3 +13,6 @@ log/
 # Python 字节码缓存（可重新生成，不入库）
 __pycache__/
 *.pyc
+
+# 运行时数据（SQLite 语音库、OTA 缓存等，通过 docker -v 挂载持久化，不入库）
+data/
