@@ -102,6 +102,8 @@ bool VoiceStore::open(const std::string & path) {
   // 幂等迁移（v1 → v2）+ 首次建表
   if (!migrate_v1_to_v2_locked()) return false;
   if (!ensure_schema_locked()) return false;
+  // 出厂默认语音：仅当 voice_contents 为空时植入，失败不阻塞启动
+  seed_default_items_locked();
   return true;
 }
 
@@ -224,6 +226,75 @@ bool VoiceStore::ensure_schema_locked() {
       "CREATE INDEX IF NOT EXISTS idx_vc_dev_scene "
       "ON voice_contents(device_index, scene, enabled, sort_order);");
   return ok;
+}
+
+// =============================================================================
+// 出厂默认语音：仅当 voice_contents 表为空时植入（幂等，不覆盖用户/云端已有数据）
+// 售卖车场景：device_index=0 为顾客主路（cart_485_port2），1 为第二路（cart_485_port3）
+// speaker/volume 留 NULL → 播报时回退到 devices 表的 default_speaker / default_volume
+// =============================================================================
+bool VoiceStore::seed_default_items_locked() {
+  if (!db_) return false;
+
+  // 已有任意条目（含云端下发 / 用户自建）则跳过，绝不覆盖
+  int64_t cnt = 0;
+  sqlite3_stmt * cs = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM voice_contents", -1, &cs, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(cs) == SQLITE_ROW) cnt = sqlite3_column_int64(cs, 0);
+    sqlite3_finalize(cs);
+  }
+  if (cnt > 0) return true;
+
+  struct SeedRow { uint8_t dev; const char * scene; const char * text; int32_t sort; };
+  static const SeedRow kSeed[] = {
+    // ---- device_index=0：顾客主路（面向顾客） ----
+    {0, "boot",          "系统已启动，欢迎使用售卖车",                 1},
+    {0, "welcome",       "您好，欢迎光临，请扫码选购",                 1},
+    {0, "hustle",        "新鲜美味，现做现卖，欢迎扫码下单",           1},
+    {0, "order_success", "下单成功，请稍候，马上为您制作",             1},
+    {0, "order_start",   "您的订单已开始制作，请稍候",                 1},
+    {0, "pickup",        "您的餐品已制作完成，请取餐，谢谢惠顾",       1},
+    {0, "sold_out",      "抱歉，该商品已售罄，请选择其他商品",         1},
+    {0, "closing",       "今日营业已结束，感谢惠顾，欢迎下次光临",     1},
+    {0, "fault",         "设备出现异常，请联系工作人员处理",           1},
+    // ---- device_index=1：第二路（与主路相同的售卖场景，后期按需差异化） ----
+    {1, "boot",          "系统已启动，欢迎使用售卖车",                 1},
+    {1, "welcome",       "您好，欢迎光临，请扫码选购",                 1},
+    {1, "hustle",        "新鲜美味，现做现卖，欢迎扫码下单",           1},
+    {1, "order_success", "下单成功，请稍候，马上为您制作",             1},
+    {1, "order_start",   "您的订单已开始制作，请稍候",                 1},
+    {1, "pickup",        "您的餐品已制作完成，请取餐，谢谢惠顾",       1},
+    {1, "sold_out",      "抱歉，该商品已售罄，请选择其他商品",         1},
+    {1, "closing",       "今日营业已结束，感谢惠顾，欢迎下次光临",     1},
+    {1, "fault",         "设备出现异常，请联系工作人员处理",           1},
+  };
+
+  exec_sql(db_, "BEGIN IMMEDIATE;");
+  sqlite3_stmt * stmt = nullptr;
+  const char * sql =
+      "INSERT INTO voice_contents(device_index,scene,text,speaker,volume,"
+      " enabled,sort_order,updated_at)"
+      " VALUES(?,?,?,NULL,NULL,1,?,?);";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    exec_sql(db_, "ROLLBACK;");
+    return false;
+  }
+  bool ok = true;
+  const int64_t ts = now_ms();
+  for (const auto & r : kSeed) {
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    sqlite3_bind_int(stmt, 1, r.dev);
+    sqlite3_bind_text(stmt, 2, r.scene, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, r.text, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, r.sort);
+    sqlite3_bind_int64(stmt, 5, ts);
+    if (sqlite3_step(stmt) != SQLITE_DONE) ok = false;
+  }
+  sqlite3_finalize(stmt);
+  if (!ok) { exec_sql(db_, "ROLLBACK;"); return false; }
+  exec_sql(db_, "COMMIT;");
+  return true;
 }
 
 // =============================================================================

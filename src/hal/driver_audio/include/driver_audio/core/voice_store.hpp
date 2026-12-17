@@ -95,6 +95,7 @@ class VoiceStore {
  private:
   bool migrate_v1_to_v2_locked();   // 幂等迁移（检测 → ALTER → 落新表 → 最后 DROP 旧 config）
   bool ensure_schema_locked();      // 新库建表（只在迁移未做过时走）
+  bool seed_default_items_locked(); // 表为空时植入售卖场景出厂默认语音（幂等，不覆盖已有数据）
 
   // 内部辅助（调用方已持锁）
   std::vector<VoiceLibraryItem> do_list_items(const uint8_t * dev_filter) const;

@@ -272,6 +272,7 @@ public:
             throw std::runtime_error("connection dropped during subscribe");
           }
           resend_last_status();
+          resend_last_voice_report();
           connecting_.store(false);
           return;
         } catch (const std::exception & e) {
@@ -481,8 +482,18 @@ private:
   }
   void cloud_voice_library_callback(const robot_msgs::msg::VoiceLibraryReport::SharedPtr msg) {
     // driver_audio 发全量语音库上报 → bridge 转 MQTT voice/library
-    publish_mqtt(voice_library_topic_,
-                  service_cloud_comm::core::encode_voice_library_report(*msg), uplink_qos_);
+    try {
+      auto j = service_cloud_comm::core::encode_voice_library_report(*msg);
+      // 缓存最后一份全量上报：broker 抖动断连时，重连后由 resend_last_voice_report 补发
+      {
+        std::lock_guard<std::mutex> lk(voice_report_mutex_);
+        last_voice_report_ = j;
+        has_last_voice_report_ = true;
+      }
+      publish_mqtt(voice_library_topic_, j, uplink_qos_);
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(this->get_logger(), "voice library report encode/publish failed: %s", e.what());
+    }
   }
 
   // 告警限速发送线程：从队列取一条 → publish → sleep interval，循环。
@@ -596,12 +607,28 @@ private:
     publish_mqtt(ota_status_topic_, payload, 0);
   }
 
+  // 重连后补发最后一份语音库全量上报（broker 抖动导致上行丢失时兜底）
+  void resend_last_voice_report() {
+    json payload;
+    {
+      std::lock_guard<std::mutex> lk(voice_report_mutex_);
+      if (!has_last_voice_report_) return;
+      payload = last_voice_report_;
+    }
+    RCLCPP_INFO(this->get_logger(), "resend last voice library report after reconnect");
+    publish_mqtt(voice_library_topic_, payload, uplink_qos_);
+  }
+
   std::shared_ptr<mqtt::async_client> mqtt_client_;
   std::unique_ptr<MqttCallbackHandler> callback_handler_;
   std::atomic<bool> connecting_{false};
   std::mutex status_mutex_;
   json last_status_;
   bool has_last_status_{false};
+  // 最后一份语音库全量上报缓存，重连后补发（broker 抖动兜底）
+  std::mutex voice_report_mutex_;
+  json last_voice_report_;
+  bool has_last_voice_report_{false};
   std::atomic<bool> publish_error_logged_{false};
 
   std::string device_id_;
