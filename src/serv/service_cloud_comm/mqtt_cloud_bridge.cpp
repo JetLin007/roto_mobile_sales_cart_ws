@@ -10,6 +10,7 @@
 #include "robot_msgs/msg/task_query.hpp"
 #include "robot_msgs/msg/motion_command.hpp"
 #include "robot_msgs/msg/device_command.hpp"
+#include "robot_msgs/msg/voice_play.hpp"
 #include "robot_msgs/msg/config_update.hpp"
 #include "robot_msgs/msg/time_sync_response.hpp"
 #include "robot_msgs/msg/time_sync_request.hpp"
@@ -70,6 +71,7 @@ public:
     this->declare_parameter("query_topic", "cmd/query");
     this->declare_parameter("motion_topic", "cmd/motion");
     this->declare_parameter("device_topic", "cmd/device");
+    this->declare_parameter("voice_topic", "cmd/voice");
     this->declare_parameter("config_topic", "config/update");
     this->declare_parameter("time_sync_resp_topic", "cmd/time_sync_resp");
     // v1.3 上行主题（RK → Cloud）
@@ -107,6 +109,7 @@ public:
     query_topic_ = get_parameter("query_topic").as_string();
     motion_topic_ = get_parameter("motion_topic").as_string();
     device_topic_ = get_parameter("device_topic").as_string();
+    voice_topic_ = get_parameter("voice_topic").as_string();
     config_topic_ = get_parameter("config_topic").as_string();
     time_sync_resp_topic_ = get_parameter("time_sync_resp_topic").as_string();
     ack_topic_ = get_parameter("ack_topic").as_string();
@@ -135,6 +138,7 @@ public:
     pub_device_ = this->create_publisher<robot_msgs::msg::DeviceCommand>("/device/command", 10);
     pub_config_ = this->create_publisher<robot_msgs::msg::ConfigUpdate>("/config/update", 10);
     pub_time_resp_ = this->create_publisher<robot_msgs::msg::TimeSyncResponse>("/time_sync/response", 10);
+    pub_voice_ = this->create_publisher<robot_msgs::msg::VoicePlay>("/voice_play", 10);
 
     // v1.3 上行：ROS 业务节点 → MQTT 云端
     sub_cloud_ack_ = this->create_subscription<robot_msgs::msg::CommandAck>(
@@ -223,6 +227,7 @@ public:
         mqtt_client_->subscribe(query_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(motion_topic_, motion_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(device_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
+        mqtt_client_->subscribe(voice_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(config_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         mqtt_client_->subscribe(time_sync_resp_topic_, downlink_qos_)->wait_for(std::chrono::seconds(5));
         RCLCPP_INFO(this->get_logger(),
@@ -359,6 +364,22 @@ private:
       pub_device_->publish(m);
       RCLCPP_INFO(this->get_logger(), "cmd/device forwarded: target=%s module=%s cmd=%u",
                   m.target.c_str(), m.module_id.c_str(), m.command);
+    } else if (topic == voice_topic_) {
+      robot_msgs::msg::VoicePlay m;
+      if (!service_cloud_comm::core::decode_voice_command(j, device_id_, m, err)) { reject(topic, err); return; }
+      pub_voice_->publish(m);
+      RCLCPP_INFO(this->get_logger(), "cmd/voice forwarded: text='%s' priority=%u volume=%u speaker=%d",
+                  m.text.c_str(), m.priority, m.volume, m.speaker);
+      // 回 ACK 到 cmd/ack：已受理并下发 /voice_play 给 driver_audio
+      robot_msgs::msg::CommandAck ack;
+      ack.ack_msg_id = m.header.msg_id;
+      ack.ack_topic = "cmd/voice";
+      ack.status = robot_msgs::msg::CommandAck::ACK_SUCCESS;
+      ack.header.msg_id = gen_msg_id();
+      ack.header.timestamp_ms = now_ms();
+      ack.header.protocol_version = "1.3";
+      ack.header.cart_id = device_id_;
+      publish_mqtt(ack_topic_, service_cloud_comm::core::encode_command_ack(ack), uplink_qos_);
     } else if (topic == config_topic_) {
       robot_msgs::msg::ConfigUpdate m;
       if (!service_cloud_comm::core::decode_config_update(j, device_id_, m, err)) { reject(topic, err); return; }
@@ -540,7 +561,7 @@ private:
 
   std::string ota_app_topic_, ota_chassis_topic_, ota_status_topic_;
   std::string order_topic_, cancel_topic_, query_topic_, motion_topic_;
-  std::string device_topic_, config_topic_, time_sync_resp_topic_;
+  std::string device_topic_, voice_topic_, config_topic_, time_sync_resp_topic_;
   std::string ack_topic_, task_event_topic_, state_report_topic_;
   std::string rfid_topic_, alarm_notify_topic_, time_sync_req_topic_;
 
@@ -554,6 +575,7 @@ private:
   rclcpp::Publisher<robot_msgs::msg::DeviceCommand>::SharedPtr pub_device_;
   rclcpp::Publisher<robot_msgs::msg::ConfigUpdate>::SharedPtr pub_config_;
   rclcpp::Publisher<robot_msgs::msg::TimeSyncResponse>::SharedPtr pub_time_resp_;
+  rclcpp::Publisher<robot_msgs::msg::VoicePlay>::SharedPtr pub_voice_;
 
   rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cloud_ack_;
   rclcpp::Subscription<robot_msgs::msg::CommandAck>::SharedPtr sub_cmd_ack_;

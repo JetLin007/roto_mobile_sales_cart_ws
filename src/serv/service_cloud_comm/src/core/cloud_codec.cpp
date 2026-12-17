@@ -464,6 +464,29 @@ bool decode_device_command(const json & j, const std::string & cart_id,
   return true;
 }
 
+bool decode_voice_command(const json & j, const std::string & cart_id,
+                          robot_msgs::msg::VoicePlay & out, std::string & err) {
+  using V = robot_msgs::msg::VoicePlay;
+  if (!is_obj(j, err)) return false;
+  std::string msg_id; int64_t ts = 0;
+  if (!get_str(j, "msg_id", msg_id, err)) return false;
+  if (!get_i64(j, "timestamp", ts, err)) return false;
+  // text 必填且非空：云端自定义语音走 TTS
+  if (!get_str(j, "text", out.text, err)) return false;
+  if (out.text.empty()) { err = "text must not be empty"; return false; }
+  // priority：可选字符串 HIGH/NORMAL/ALARM，缺失默认 NORMAL
+  std::string pri = opt_str(j, "priority");
+  if (pri == "HIGH") out.priority = V::PRIORITY_HIGH;
+  else if (pri == "ALARM") out.priority = V::PRIORITY_ALARM;
+  else out.priority = V::PRIORITY_NORMAL;
+  // volume / speaker：可选，0 表示未设置（车端 driver_audio 用默认）
+  out.volume = static_cast<uint8_t>(opt_i64(j, "volume", 0));
+  out.speaker = static_cast<int32_t>(opt_i64(j, "speaker", 0));
+  out.audio_uri.clear();
+  fill_header(out.header, msg_id, ts, cart_id);
+  return true;
+}
+
 bool decode_config_update(const json & j, const std::string & cart_id,
                           robot_msgs::msg::ConfigUpdate & out, std::string & err) {
   if (!is_obj(j, err)) return false;

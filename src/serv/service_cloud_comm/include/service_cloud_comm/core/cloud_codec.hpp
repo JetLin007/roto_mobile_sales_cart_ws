@@ -10,6 +10,7 @@
 #include "robot_msgs/msg/task_query.hpp"
 #include "robot_msgs/msg/motion_command.hpp"
 #include "robot_msgs/msg/device_command.hpp"
+#include "robot_msgs/msg/voice_play.hpp"
 #include "robot_msgs/msg/config_update.hpp"
 #include "robot_msgs/msg/time_sync_response.hpp"
 #include "robot_msgs/msg/time_sync_request.hpp"
@@ -60,6 +61,9 @@ bool decode_motion_command(const nlohmann::json & j, const std::string & cart_id
 
 bool decode_device_command(const nlohmann::json & j, const std::string & cart_id,
                            robot_msgs::msg::DeviceCommand & out, std::string & err);
+
+bool decode_voice_command(const nlohmann::json & j, const std::string & cart_id,
+                          robot_msgs::msg::VoicePlay & out, std::string & err);
 
 bool decode_config_update(const nlohmann::json & j, const std::string & cart_id,
                           robot_msgs::msg::ConfigUpdate & out, std::string & err);
