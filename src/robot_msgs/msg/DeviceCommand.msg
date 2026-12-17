@@ -14,6 +14,10 @@ string operator_id        # 审计标识，不等于驾驶权
 string target             # CHASSIS / COFFEE_MACHINE / MERCHANDISE_CABINET / DRINK_FRIDGE
 string module_id
 uint8 command             # CMD_*
+bool enable               # cmd/device 下发的目标状态：云端 UI 的真实意图（开启=true/关闭=false）。
+                          # UI 每次操作会连发 CMD_SIM_ALARM_ON(5)+CMD_SIM_ALARM_OFF(6) 一对，两条 enable 相同，
+                          # 设备端须以 enable 为准判断开/关，不能仅凭 command 脉冲。
+                          # bridge 解码时若 JSON 缺失 enable，则按 command 推导默认值（5→true / 6→false），兼容旧客户端。
 string control_session_id # ENTER_REMOTE 必填
 string auth_ref           # ENTER_REMOTE 必填，已授权引用
 float32 target_temp       # 0 表示未设置

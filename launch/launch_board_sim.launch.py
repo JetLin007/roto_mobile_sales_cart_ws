@@ -32,6 +32,14 @@ bridge_default = {
     'cloud_username': '',   # 空 = CONNECT 不设 username bit（Python broker 兼容）
     'cloud_password': '',
     'device_id':     SIM_CART_ID,
+    # 根因（探针验证）：Windows 模拟器 broker 对单连接短时间内连发多条 PUBLISH 会
+    # 主动断开连接（连发≥2 条告警即被踢，间隔≥200ms 逐条发则稳定）。bridge 突发 7 条
+    # 告警时每 2s 被踢一轮，下行 OFF 命令落在断连窗口丢失 → CLEARED 不上报、ACTIVE 持续。
+    # 修复：mqtt_cloud_bridge 对 alarm/notify 做队列化限速，逐条间隔发出。
+    # cloud_uplink_qos=0 仍保留（减少 PUBACK 交互，叠加更稳）。
+    'cloud_uplink_qos': 0,
+    'alarm_publish_interval_ms': 250,
+    'cloud_downlink_qos': 1,
     'ota_app_topic':     f'cart/{SIM_CART_ID}/ota/app/version',
     'ota_chassis_topic': f'cart/{SIM_CART_ID}/ota/chassis/version',
     'ota_status_topic':  f'cart/{SIM_CART_ID}/ota/status',
@@ -96,7 +104,8 @@ def generate_launch_description():
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
              parameters=[{'sim_fail_all_actions': LaunchConfiguration('sim_order_fail_all'),
                           'sim_fail_random_prob': LaunchConfiguration('sim_order_fail_prob')}]),
-        Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
+        Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn',
+             parameters=[{'sim_bms_republish_interval_ms': 10000}]),
         # 联调专用：接收 cmd/device 的 SIM_ALARM_ON(5)/OFF(6) 远程开/关模拟异常告警
         Node(package='app_alarm_warn', executable='sim_alarm_control_node', name='sim_alarm_control'),
 

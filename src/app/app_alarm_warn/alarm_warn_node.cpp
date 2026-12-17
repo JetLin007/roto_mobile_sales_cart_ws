@@ -65,8 +65,8 @@ public:
     }
 
     // ---- 模拟异常开启时，按固定频率持续重发当前激活告警 ----
-    // 让云端持续收到上报（而非仅 ON/OFF 瞬间各一次）；默认 2s 一次，可远程调参。
-    this->declare_parameter<int>("sim_bms_republish_interval_ms", 2000);
+    // 让云端持续收到上报（而非仅 ON/OFF 瞬间各一次）；默认 10s 一次，可远程调参。
+    this->declare_parameter<int>("sim_bms_republish_interval_ms", 10000);
     create_republish_timer(this->get_parameter("sim_bms_republish_interval_ms").as_int());
 
     // sim_bms_burst 参数回调：远程开关 BMS 全量告警注入（由 sim_alarm_control_node 触发）

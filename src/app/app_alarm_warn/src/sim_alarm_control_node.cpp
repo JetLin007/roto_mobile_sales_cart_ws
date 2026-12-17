@@ -2,8 +2,9 @@
 // sim_alarm_control_node.cpp — 模拟异常告警远程开关（联调专用）
 // -----------------------------------------------------------------------------
 // 接收 PC 端经云端下发的 cmd/device：
-//   command = SIM_ALARM_ON  (5) → 一键开启模拟异常告警
-//   command = SIM_ALARM_OFF (6) → 一键关闭模拟异常告警
+//   command = SIM_ALARM_ON  (5) / SIM_ALARM_OFF (6) → 模拟告警开关命令
+//   真正的开/关意图由 payload 的 enable 字段决定（UI 每次操作连发 5+6 一对，两条 enable 相同），
+//   本节点以 enable 为准 apply，不依赖 command 脉冲、不做防抖。
 // 通过 set_parameters 远程控制两个下游节点，数据驱动、无需重启：
 //   - driver_bms:   sim_bms_fault_enabled  → BMS 数据变异常/恢复
 //                   → app_alarm_warn 自然触发 ACTIVE / 发 CLEARED
@@ -36,26 +37,25 @@ class SimAlarmControlNode : public rclcpp::Node {
 
     RCLCPP_INFO(this->get_logger(),
                 "sim_alarm_control started: /device/command SIM_ALARM_ON(5)/OFF(6) "
-                "-> bms=%s alarm=%s",
+                "以 enable 字段为准 -> bms=%s alarm=%s",
                 bms_node_name_.c_str(), alarm_node_name_.c_str());
   }
 
  private:
   void on_device(const robot_msgs::msg::DeviceCommand::SharedPtr msg) {
     using D = robot_msgs::msg::DeviceCommand;
-    bool enable = false;
-    if (msg->command == D::CMD_SIM_ALARM_ON) {
-      enable = true;
-    } else if (msg->command == D::CMD_SIM_ALARM_OFF) {
-      enable = false;
-    } else {
-      return;  // 非模拟告警开关命令，忽略（由 order_task 等其他订阅者处理）
+    // 仅处理模拟告警开关命令；其余命令（SET_TEMPERATURE 等）由其他订阅者处理。
+    if (msg->command != D::CMD_SIM_ALARM_ON && msg->command != D::CMD_SIM_ALARM_OFF) {
+      return;
     }
+    // UI 每次操作连发 ON(5)+OFF(6) 一对，两条 enable 相同，真正的开/关意图在 enable 字段。
+    // 以 enable 为准 apply（幂等），不再依赖 command 脉冲、不做防抖。
     RCLCPP_WARN(this->get_logger(),
-                "SIM_ALARM %s requested (target=%s module=%s operator=%s)",
-                enable ? "ON" : "OFF", msg->target.c_str(),
-                msg->module_id.c_str(), msg->operator_id.c_str());
-    apply(enable);
+                "SIM_ALARM %s requested (target=%s module=%s operator=%s enable=%d)",
+                msg->enable ? "ON" : "OFF",
+                msg->target.c_str(), msg->module_id.c_str(), msg->operator_id.c_str(),
+                msg->enable);
+    apply(msg->enable);
   }
 
   // 异步 fire-and-forget：不在回调里 wait future，避免 executor 死锁。

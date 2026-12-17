@@ -1,6 +1,7 @@
 #include "service_cloud_comm/core/cloud_codec.hpp"
 
 #include <cstdint>
+#include <string>  // std::stoi（command 兼容数字字符串下发）
 
 namespace service_cloud_comm {
 namespace core {
@@ -418,9 +419,29 @@ bool decode_device_command(const json & j, const std::string & cart_id,
   if (!get_str(j, "operator_id", out.operator_id, err)) return false;
   if (!get_str(j, "target", out.target, err)) return false;
   if (!get_str(j, "module_id", out.module_id, err)) return false;
-  std::string cmd;
-  if (!get_str(j, "command", cmd, err)) return false;
-  if (!parse_device_cmd(cmd, out.command)) { err = "invalid command: " + cmd; return false; }
+  // command 兼容两种下发格式：数字（如 5）或字符串名（如 "SIM_ALARM_ON" / "5"）。
+  // 云端模拟器通常发数字，旧客户端/脚本可能发字符串名，两者都要支持。
+  auto cit = j.find("command");
+  if (cit == j.end() || cit->is_null()) { err = "missing field: command"; return false; }
+  if (cit->is_number()) {
+    out.command = static_cast<uint8_t>(cit->get<int>());
+  } else if (cit->is_string()) {
+    std::string cmd = cit->get<std::string>();
+    if (!parse_device_cmd(cmd, out.command)) {
+      try { out.command = static_cast<uint8_t>(std::stoi(cmd)); }  // 兼容 "5"
+      catch (...) { err = "invalid command: " + cmd; return false; }
+    }
+  } else {
+    err = "field not string or number: command"; return false;
+  }
+  // enable：UI 下发的目标状态（可选）。UI 每次操作连发 ON(5)+OFF(6) 一对，两条 enable 相同，
+  // 设备端须以 enable 为准判断开/关。缺失时按 command 推导默认值，兼容旧客户端/探针（5→true / 6→false）。
+  auto eit = j.find("enable");
+  if (eit != j.end() && eit->is_boolean()) {
+    out.enable = eit->get<bool>();
+  } else {
+    out.enable = (out.command == D::CMD_SIM_ALARM_ON);
+  }
   out.expire_at_ms = opt_i64(j, "expire_at", 0);
   fill_header(out.header, msg_id, ts, cart_id);
 

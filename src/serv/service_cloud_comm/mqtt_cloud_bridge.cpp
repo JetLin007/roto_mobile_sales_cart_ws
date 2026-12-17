@@ -25,6 +25,8 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <queue>
+#include <condition_variable>
 #include <string>
 
 using json = nlohmann::json;
@@ -53,6 +55,10 @@ public:
     this->declare_parameter("cloud_username", "cart001");
     this->declare_parameter("cloud_password", "");
     this->declare_parameter("device_id", "cart_001");
+    // MQTT client_id 必须唯一：云端模拟器后端也会用 device_id 连接同一 broker，
+    // 若 client_id 相同会被 broker 互踢（每 ~2s 一轮，下行命令在断连窗口丢失）。
+    // 留空则自动取 device_id + "-bridge"；cart 身份仍由 payload.cart_id 与主题携带。
+    this->declare_parameter<std::string>("mqtt_client_id", "");
     this->declare_parameter("report_interval_ms", 5000);
     // OTA 主题（保持既有参数名与默认值，兼容现有启动脚本与验证工具）
     this->declare_parameter("ota_app_topic", "ota/app/version");
@@ -78,12 +84,18 @@ public:
     this->declare_parameter("cloud_downlink_qos", 1);
     this->declare_parameter("motion_qos", 0);
     this->declare_parameter("cloud_uplink_qos", 1);
+    // 告警突发限速：联调 broker 对单连接短时间内连发多条 PUBLISH 会主动断开连接，
+    // 导致下行 OFF 命令在断连窗口丢失、CLEARED 不上报。告警突发（7 条）需逐条
+    // 间隔发送以避开 broker 速率限制；0 表示不限速（保持原行为）。
+    this->declare_parameter("alarm_publish_interval_ms", 250);
 
     std::string broker = get_parameter("cloud_broker").as_string();
     int port = static_cast<int>(get_parameter("cloud_port").as_int());
     std::string username = get_parameter("cloud_username").as_string();
     std::string password = get_parameter("cloud_password").as_string();
     device_id_ = get_parameter("device_id").as_string();
+    mqtt_client_id_ = get_parameter("mqtt_client_id").as_string();
+    if (mqtt_client_id_.empty()) mqtt_client_id_ = device_id_ + "-bridge";
     int interval = static_cast<int>(get_parameter("report_interval_ms").as_int());
     report_interval_ms_ = interval;
 
@@ -106,6 +118,7 @@ public:
     downlink_qos_ = static_cast<int>(get_parameter("cloud_downlink_qos").as_int());
     motion_qos_ = static_cast<int>(get_parameter("motion_qos").as_int());
     uplink_qos_ = static_cast<int>(get_parameter("cloud_uplink_qos").as_int());
+    alarm_publish_interval_ms_ = static_cast<int>(get_parameter("alarm_publish_interval_ms").as_int());
 
     // ===== ROS 侧：先建好所有发布/订阅，避免 MQTT 回调早于发布者创建而空指针 =====
     // OTA 下行（保持不变）
@@ -172,7 +185,7 @@ public:
 
     bool tls = get_parameter("cloud_tls").as_bool();
     std::string uri = (tls ? "ssl://" : "tcp://") + broker + ":" + std::to_string(port);
-    mqtt_client_ = std::make_shared<mqtt::async_client>(uri, device_id_);
+    mqtt_client_ = std::make_shared<mqtt::async_client>(uri, mqtt_client_id_);
 
     // ===== MQTT 连接（paho-mqttpp3 1.5.0 可用 API）=====
     mqtt::connect_options opts;
@@ -228,10 +241,19 @@ public:
         attempt++;
         try {
           mqtt_client_->connect(opts)->wait_for(std::chrono::seconds(10));
+          if (!mqtt_client_->is_connected()) {
+            throw std::runtime_error("connect did not establish (timeout or rejected)");
+          }
           RCLCPP_INFO(this->get_logger(),
                       "Connected to cloud MQTT %s (attempt #%d)", uri.c_str(), attempt);
           publish_error_logged_.store(false);
           subscribe_all();
+          // 订阅期间连接可能被 broker 踢掉（如同名 client_id 冲突），
+          // subscribe_all 内部会吞异常，必须在此校验连接仍在；
+          // 否则函数直接 return，不再重试 → bridge 永久假死（连不上但也不重连）。
+          if (!mqtt_client_->is_connected()) {
+            throw std::runtime_error("connection dropped during subscribe");
+          }
           resend_last_status();
           connecting_.store(false);
           return;
@@ -257,8 +279,17 @@ public:
     std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
 
     RCLCPP_INFO(this->get_logger(),
-                "comm_mqtt_cloud started (v1.3 aligned), report interval: %dms, uplink_qos=%d",
-                interval, uplink_qos_);
+                "comm_mqtt_cloud started (v1.3 aligned), report interval: %dms, uplink_qos=%d, alarm_interval=%dms",
+                interval, uplink_qos_, alarm_publish_interval_ms_);
+
+    // 告警限速发送线程：把突发的多条 alarm/notify 逐条间隔发出，避开 broker 突发断连
+    alarm_sender_thread_ = std::thread(&MqttCloudBridge::alarm_sender_loop, this);
+  }
+
+  ~MqttCloudBridge() {
+    alarm_sender_running_.store(false, std::memory_order_release);
+    alarm_queue_cv_.notify_all();
+    if (alarm_sender_thread_.joinable()) alarm_sender_thread_.join();
   }
 
 private:
@@ -363,7 +394,43 @@ private:
     publish_mqtt(rfid_topic_, service_cloud_comm::core::encode_rfid_inventory(*msg), uplink_qos_);
   }
   void cloud_alarm_callback(const robot_msgs::msg::AlarmEvent::SharedPtr msg) {
-    publish_mqtt(alarm_notify_topic_, service_cloud_comm::core::encode_alarm_event(*msg), uplink_qos_);
+    // 不直接 publish：突发多条告警会触发 broker 速率限制被踢。先入队，由
+    // alarm_sender_loop 线程按 alarm_publish_interval_ms_ 逐条间隔发出。
+    std::string payload = service_cloud_comm::core::encode_alarm_event(*msg).dump();
+    {
+      std::lock_guard<std::mutex> lk(alarm_queue_mutex_);
+      alarm_payload_queue_.push(std::move(payload));
+    }
+    alarm_queue_cv_.notify_one();
+  }
+
+  // 告警限速发送线程：从队列取一条 → publish → sleep interval，循环。
+  // interval<=0 时退化为立即发送（保持原行为，但仍经队列保证顺序）。
+  void alarm_sender_loop() {
+    while (alarm_sender_running_.load(std::memory_order_acquire)) {
+      std::string payload;
+      {
+        std::unique_lock<std::mutex> lk(alarm_queue_mutex_);
+        alarm_queue_cv_.wait_for(lk, std::chrono::milliseconds(500),
+          [this] {
+            return !alarm_payload_queue_.empty() ||
+                   !alarm_sender_running_.load(std::memory_order_relaxed);
+          });
+        if (!alarm_sender_running_.load(std::memory_order_relaxed)) break;
+        if (alarm_payload_queue_.empty()) continue;
+        payload = std::move(alarm_payload_queue_.front());
+        alarm_payload_queue_.pop();
+      }
+      try {
+        json j = json::parse(payload);
+        publish_mqtt(alarm_notify_topic_, j, uplink_qos_);
+      } catch (const std::exception & e) {
+        RCLCPP_ERROR(this->get_logger(), "alarm sender publish failed: %s", e.what());
+      }
+      if (alarm_publish_interval_ms_ > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(alarm_publish_interval_ms_));
+      }
+    }
   }
   void time_sync_req_callback(const robot_msgs::msg::TimeSyncRequest::SharedPtr msg) {
     publish_mqtt(time_sync_req_topic_, service_cloud_comm::core::encode_time_sync_request(*msg), uplink_qos_);
@@ -457,10 +524,18 @@ private:
   std::atomic<bool> publish_error_logged_{false};
 
   std::string device_id_;
+  std::string mqtt_client_id_;  // 实际 MQTT 连接用的 client_id（默认 device_id+"-bridge"），避免与云端模拟器冲突
   int report_interval_ms_{5000};
   int downlink_qos_{1};
   int motion_qos_{0};
   int uplink_qos_{1};
+  int alarm_publish_interval_ms_{250};  // 告警逐条发送间隔，0=不限速
+  // 告警限速发送队列（突发告警 → 逐条间隔发出，避开 broker 突发断连）
+  std::queue<std::string> alarm_payload_queue_;
+  std::mutex alarm_queue_mutex_;
+  std::condition_variable alarm_queue_cv_;
+  std::thread alarm_sender_thread_;
+  std::atomic<bool> alarm_sender_running_{true};
   std::atomic<uint64_t> msg_seq_{0};
 
   std::string ota_app_topic_, ota_chassis_topic_, ota_status_topic_;
