@@ -45,6 +45,14 @@ bridge_default = {
     'ota_status_topic':  f'cart/{SIM_CART_ID}/ota/status',
 }
 
+# 本地 Kiosk broker（宿主 mosquitto 1883）鉴权参数。
+# 账号口令不写入 git 仓库：docker run 通过 --env-file /etc/roto/mqtt-auth.env
+# 注入 LOCAL_MQTT_USERNAME / LOCAL_MQTT_PASSWORD；缺省为空 = 匿名（兼容旧 broker）。
+local_bridge_default = {
+    'mqtt_username': os.environ.get('LOCAL_MQTT_USERNAME', ''),
+    'mqtt_password': os.environ.get('LOCAL_MQTT_PASSWORD', ''),
+}
+
 
 def generate_launch_description():
     ota_params = [PARAMS] if os.path.isfile(PARAMS) else []
@@ -94,7 +102,8 @@ def generate_launch_description():
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
              name='service_cloud_comm',
              parameters=[bridge_default]),
-        Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm'),
+        Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm',
+             parameters=[local_bridge_default]),
         # config：订阅 /config/update 做配置热更新
         # target_nodes：APPLIED 后推送 payload 字符串到这些节点；业务参数（心跳/SKU 白名单）按 key 映射独立推送
         Node(package='service_config', executable='service_config_node', name='service_config',

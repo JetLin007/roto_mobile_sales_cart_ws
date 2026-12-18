@@ -41,6 +41,14 @@ def generate_launch_description():
         'ota_status_topic':  'cart/cart-0000001/ota/status',
     }
 
+    # 本地 Kiosk broker（宿主 mosquitto 1883）鉴权参数。
+    # 账号口令不写入 git 仓库：docker run 通过 --env-file /etc/roto/mqtt-auth.env
+    # 注入 LOCAL_MQTT_USERNAME / LOCAL_MQTT_PASSWORD；缺省为空 = 匿名（兼容旧 broker）。
+    local_bridge_default = {
+        'mqtt_username': os.environ.get('LOCAL_MQTT_USERNAME', ''),
+        'mqtt_password': os.environ.get('LOCAL_MQTT_PASSWORD', ''),
+    }
+
     return LaunchDescription([
         DeclareLaunchArgument('chassis_serial_port', default_value='/dev/cart_485_port0',
                               description='底盘 STM32 所在的 RS485 串口（udev 别名 cart_485_port0~15）'),
@@ -82,7 +90,8 @@ def generate_launch_description():
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
              name='service_cloud_comm',
              parameters=[bridge_default]),
-        Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm'),
+        Node(package='service_local_comm', executable='comm_mqtt_private', name='service_local_comm',
+             parameters=[local_bridge_default]),
         # config：订阅 /config/update 做配置热更新；缺它云端下发的 config/update 会被丢弃
         # 注意：该节点只声明了 config_base_dir / target_nodes，未声明 cart_id，不要传 cart_id
         # target_nodes：APPLIED 后推送 payload 字符串到这些节点；业务参数按 key 映射独立推送

@@ -80,6 +80,13 @@ class OrderTaskNode : public rclcpp::Node {
     const double fail_prob = this->get_parameter("sim_fail_random_prob").as_double();
     const auto fail_ids = this->get_parameter("sim_fail_action_ids").as_string_array();
 
+    // ---- 模拟咖啡制作时长（联调演示时序）----
+    // 收到咖啡订单后立即上报 EXECUTING(progress=10, stage=making)，
+    // 经过 sim_make_ms 再上报 PRODUCED(progress=100, stage=done, 带取餐码)。
+    // 默认 10000ms = 10 秒；设为 0 可恢复亚秒级快速自动化测试节奏。
+    this->declare_parameter("sim_make_ms", 10000);
+    const int64_t sim_make_ms = this->get_parameter("sim_make_ms").as_int();
+
     // ---- 动态配置（config/update 热更新，无需重启）----
     // allowed_skus：SKU 售卖白名单，空数组=不限制；非空时非白名单 SKU 订单直接拒单。
     this->declare_parameter<std::vector<std::string>>("allowed_skus",
@@ -130,8 +137,15 @@ class OrderTaskNode : public rclcpp::Node {
     // ---- 执行器（模拟；硬件就绪后换 PeripheralCmd 客户端实现）----
     // 注入订单异常模拟参数，联调时可按需开启；生产 launch_board 不传即默认全成功。
     core::SimulatedExecutor::Timing t;
+    t.make_ms = sim_make_ms;  // 咖啡制作耗时（默认 10s，见 sim_make_ms 参数）
     executor_ = std::make_shared<core::SimulatedExecutor>(
         t, fail_ids, fail_all, fail_prob);
+    RCLCPP_INFO(this->get_logger(),
+                "[SIM MODE] executor timings: make=%lldms unlock=%lldms close=%lldms pickup=%lldms",
+                static_cast<long long>(t.make_ms),
+                static_cast<long long>(t.unlock_ms),
+                static_cast<long long>(t.close_ms),
+                static_cast<long long>(t.pickup_ms));
     if (fail_all || fail_prob > 0.0 || !fail_ids.empty()) {
       RCLCPP_WARN(this->get_logger(),
                   "[SIM MODE] order_task anomaly simulation ENABLED: "

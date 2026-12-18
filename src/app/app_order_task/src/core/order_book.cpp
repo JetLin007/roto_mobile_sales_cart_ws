@@ -81,6 +81,9 @@ robot_msgs::msg::TaskAction OrderBook::to_initial_action(const robot_msgs::msg::
   t.unexecuted = true;  // 尚未启动物理动作
   t.cabinet_id = a.cabinet_id;
   t.transaction_id = a.params.transaction_id;
+  // 取餐码优先取动作级 params.pickup_code（协议 actions[].params）；
+  // 若云端只在订单顶层给了 pickup_code，由 build_event 用整单码兜底。
+  t.pickup_code = a.params.pickup_code;
   t.progress = -1;       // -1 = null（协议 progress 空=null）
   t.estimated_remaining_sec = -1;
   return t;
@@ -181,6 +184,12 @@ bool OrderBook::build_event(const std::string & task_id,
   out.event_version = rec.event_version;
   out.query_msg_id = query_msg_id;      // 非查询触发时 node 传空串
   out.actions = rec.actions;            // 全量快照
+  // 取餐码兜底：动作级缺省时使用整单 pickup_code（协议顶层与 actions[] 均可携带）
+  if (!rec.pickup_code.empty()) {
+    for (auto & a : out.actions) {
+      if (a.pickup_code.empty()) a.pickup_code = rec.pickup_code;
+    }
+  }
   return true;
 }
 

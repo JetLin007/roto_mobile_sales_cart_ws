@@ -33,6 +33,7 @@ docker build -t roto-builder-fixed -f Dockerfile .
 docker stop roto-builder && docker rm roto-builder
 docker run -d --name roto-builder --network host --privileged \
   --restart=unless-stopped \
+  --env-file /etc/roto/mqtt-auth.env \
   -v /dev:/dev \
   -v /data/workspace/roto_mobile_sales_cart_ws:/ws \
   -v /opt/roto_ws/data/ota:/opt/roto_ws/data/ota \
