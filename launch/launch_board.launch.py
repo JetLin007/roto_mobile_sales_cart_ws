@@ -18,28 +18,84 @@ from launch.actions import DeclareLaunchArgument
 OTA_DIR   = "/opt/roto_ws/data/ota"
 PARAMS    = os.path.join(OTA_DIR, "params.yaml")
 
+DEFAULT_CART_ID = 'cart-0000001'
+
+# 云端设备身份：缺省仍是旧模拟器的 cart-0000001；/etc/roto/mqtt-auth.env 配置
+# CLOUD_MQTT_DEVICE_ID=MC-TEST-001 后，整车 cart_id（payload 头部）统一切换。
+CART_ID = os.environ.get('CLOUD_MQTT_DEVICE_ID', DEFAULT_CART_ID)
+# 云端 topic 统一前缀，正式云端形如 'cart/MC-TEST-001/'（尾部必须带 '/'）；
+# 为空时保持历史行为：仅 3 个 OTA topic 带 cart/<id>/ 前缀，其余用 C++ 裸默认。
+CLOUD_TOPIC_PREFIX = os.environ.get('CLOUD_MQTT_TOPIC_PREFIX', '')
+
+
+def _env_bool(name, default):
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+# 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
+# 配置 CLOUD_MQTT_TOPIC_PREFIX 后全部加前缀，落在设备账号被授权的 cart/<device_id>/# 命名空间。
+_CLOUD_TOPICS_BARE = {
+    'ota_app_topic':        'ota/app/version',
+    'ota_chassis_topic':    'ota/chassis/version',
+    'ota_status_topic':     'ota/status',
+    'order_topic':          'cmd/order',
+    'cancel_topic':         'cmd/cancel',
+    'query_topic':          'cmd/query',
+    'motion_topic':         'cmd/motion',
+    'device_topic':         'cmd/device',
+    'voice_topic':          'cmd/voice',
+    'config_topic':         'config/update',
+    'time_sync_resp_topic': 'cmd/time_sync_resp',
+    'ack_topic':            'cmd/ack',
+    'task_event_topic':     'task/event',
+    'state_report_topic':   'state/report',
+    'rfid_topic':           'rfid/inventory',
+    'alarm_notify_topic':   'alarm/notify',
+    'time_sync_req_topic':  'cmd/time_sync_req',
+    'voice_config_topic':   'cmd/voice_config',
+    'voice_library_topic':  'voice/library',
+}
+
 
 def generate_launch_description():
     # 如果共享目录里有 params.yaml, 就用它
     ota_params = [PARAMS] if os.path.isfile(PARAMS) else []
 
-    # bridge 配置 - 连 Windows Python simulator broker
-    # topic 协议 v1.3: cart/{cart_id}/ota/xxx
-    # 注意: cloud_username/cloud_password 显式设空 — Windows Python broker
+    # bridge 配置 - 默认连 Windows Python simulator broker（192.168.0.80:1885，匿名）。
+    # 正式云端参数由 /etc/roto/mqtt-auth.env 的 CLOUD_MQTT_* 注入；未配置时与历史版本一致。
+    # topic 协议 v1.3: cart/{cart_id}/<裸 topic>；配置 CLOUD_MQTT_TOPIC_PREFIX 后 19 个全量加前缀。
+    # 注意: 默认 cloud_username/cloud_password 显式设空 — Windows Python broker
     # 不解析 CONNECT 里的 username/password 字段, 如果 bridge 发了会导致
     # broker 偏移错位解析崩 → subscribe 立刻被断开 (2026-11-29 实测)
     bridge_default = {
-        'cloud_broker':  '192.168.0.80',
-        'cloud_port':    1885,
-        'cloud_tls':     False,
-        'cloud_username': '',   # 空 = CONNECT flags 不设 username bit
-        'cloud_password': '',   # 空 = CONNECT flags 不设 password bit
-        'device_id':     'cart-0000001',
-        # OTA MQTT topic (与 Windows simulator 协议对齐)
-        'ota_app_topic':     'cart/cart-0000001/ota/app/version',
-        'ota_chassis_topic': 'cart/cart-0000001/ota/chassis/version',
-        'ota_status_topic':  'cart/cart-0000001/ota/status',
+        'cloud_broker':   os.environ.get('CLOUD_MQTT_HOST', '192.168.0.80'),
+        'cloud_port':     int(os.environ.get('CLOUD_MQTT_PORT', '1885')),
+        'cloud_tls':      _env_bool('CLOUD_MQTT_TLS', False),
+        'cloud_username': os.environ.get('CLOUD_MQTT_USERNAME', ''),   # 空 = CONNECT flags 不设 username bit
+        'cloud_password': os.environ.get('CLOUD_MQTT_PASSWORD', ''),   # 空 = CONNECT flags 不设 password bit
+        'device_id':      CART_ID,
+        # 空 = C++ 自动用 <device_id>-bridge 作为 client id；也可用 CLOUD_MQTT_CLIENT_ID 显式固定。
+        'mqtt_client_id': os.environ.get('CLOUD_MQTT_CLIENT_ID', ''),
+        # board 版历史上沿用 C++ 默认 QoS1（sim 版因 Windows broker 兼容性缺省为 0）。
+        'cloud_uplink_qos': int(os.environ.get('CLOUD_MQTT_UPLINK_QOS', '1')),
+        'cloud_downlink_qos': int(os.environ.get('CLOUD_MQTT_DOWNLINK_QOS', '1')),
+        'alarm_publish_interval_ms': 250,
     }
+
+    if CLOUD_TOPIC_PREFIX:
+        # 正式云端：19 个 topic 统一加 cart/<device_id>/ 前缀（含 LWT 状态遗嘱，自动落在授权命名空间）。
+        for _param, _bare in _CLOUD_TOPICS_BARE.items():
+            bridge_default[_param] = CLOUD_TOPIC_PREFIX + _bare
+    else:
+        # 旧 Windows 模拟器：仅 3 个 OTA topic 带前缀，其余 topic 参数不传、走 C++ 裸默认。
+        bridge_default.update({
+            'ota_app_topic':     f'cart/{CART_ID}/ota/app/version',
+            'ota_chassis_topic': f'cart/{CART_ID}/ota/chassis/version',
+            'ota_status_topic':  f'cart/{CART_ID}/ota/status',
+        })
 
     # 本地 Kiosk broker（宿主 mosquitto 1883）鉴权参数。
     # 账号口令不写入 git 仓库：docker run 通过 --env-file /etc/roto/mqtt-auth.env
@@ -68,7 +124,7 @@ def generate_launch_description():
         Node(package='driver_chassis_rs485', executable='driver_chassis_hw', name='driver_chassis',
              parameters=[{
                  'serial_port': LaunchConfiguration('chassis_serial_port'),
-                 'cart_id': 'cart-0000001',
+                 'cart_id': CART_ID,
              }]),
         # 2.4G 遥控驱动：读 Q1200 → 映射 → 发布 CmdVel(source=SRC_RC)
         # 架构 v1.2 §6.2：遥控优先级最高，安全联锁（急停/通讯丢失/心跳失速→停车）在节点内完成
@@ -76,7 +132,7 @@ def generate_launch_description():
              parameters=[{
                  'serial_port': LaunchConfiguration('remote_serial_port'),
                  'output_topic': LaunchConfiguration('remote_output_topic'),
-                 'cart_id': 'cart-0000001',
+                 'cart_id': CART_ID,
              }]),
         # 语音播报：RS485 BY-E001；dry_run=false，串口打开失败会抛错告警
         Node(package='driver_audio', executable='driver_audio_node', name='driver_audio',
@@ -86,7 +142,7 @@ def generate_launch_description():
         # state_mgr：整车状态机 + 指令仲裁（/remote/cmd RC > /motion/command CLOUD
         # 按优先级合并 → /cmd_vel），是底盘唯一运动入口（架构 v1.2 §6.2 / §6.6）
         Node(package='service_state_mgr', executable='state_mgr_node', name='state_mgr',
-             parameters=[{'cart_id': 'cart-0000001'}]),
+             parameters=[{'cart_id': CART_ID}]),
         Node(package='service_cloud_comm', executable='comm_mqtt_cloud',
              name='service_cloud_comm',
              parameters=[bridge_default]),
@@ -99,7 +155,8 @@ def generate_launch_description():
              parameters=[{'target_nodes': ['/state_mgr', '/app_order_task']}]),
 
         # ---- App 层 ----
-        Node(package='app_order_task', executable='app_order_task_node', name='app_order_task'),
+        Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
+             parameters=[{'cart_id': CART_ID}]),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
 
         # ota_app: 统一节点名为 app_ota_manager (之前 launch 叫 service_ota_app,

@@ -24,26 +24,79 @@ PARAMS = os.path.join(OTA_DIR, "params.yaml")
 
 SIM_CART_ID = 'cart-0000001'
 
-# bridge 配置 - 与 board 版一致，连 Windows Python simulator broker（联调云端用）
+# 云端设备身份：缺省仍是旧模拟器的 cart-0000001；/etc/roto/mqtt-auth.env 配置
+# CLOUD_MQTT_DEVICE_ID=MC-TEST-001 后，整车 cart_id（payload 头部）统一切换。
+CART_ID = os.environ.get('CLOUD_MQTT_DEVICE_ID', SIM_CART_ID)
+# 云端 topic 统一前缀，正式云端形如 'cart/MC-TEST-001/'（尾部必须带 '/'）；
+# 为空时保持历史行为：仅 3 个 OTA topic 带 cart/<id>/ 前缀，其余用 C++ 裸默认。
+CLOUD_TOPIC_PREFIX = os.environ.get('CLOUD_MQTT_TOPIC_PREFIX', '')
+
+
+def _env_bool(name, default):
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+# 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
+# 配置 CLOUD_MQTT_TOPIC_PREFIX 后全部加前缀，落在设备账号被授权的 cart/<device_id>/# 命名空间。
+_CLOUD_TOPICS_BARE = {
+    'ota_app_topic':        'ota/app/version',
+    'ota_chassis_topic':    'ota/chassis/version',
+    'ota_status_topic':     'ota/status',
+    'order_topic':          'cmd/order',
+    'cancel_topic':         'cmd/cancel',
+    'query_topic':          'cmd/query',
+    'motion_topic':         'cmd/motion',
+    'device_topic':         'cmd/device',
+    'voice_topic':          'cmd/voice',
+    'config_topic':         'config/update',
+    'time_sync_resp_topic': 'cmd/time_sync_resp',
+    'ack_topic':            'cmd/ack',
+    'task_event_topic':     'task/event',
+    'state_report_topic':   'state/report',
+    'rfid_topic':           'rfid/inventory',
+    'alarm_notify_topic':   'alarm/notify',
+    'time_sync_req_topic':  'cmd/time_sync_req',
+    'voice_config_topic':   'cmd/voice_config',
+    'voice_library_topic':  'voice/library',
+}
+
+# bridge 配置：全部可由 CLOUD_MQTT_* 环境变量覆盖（docker run --env-file /etc/roto/mqtt-auth.env）。
+# 缺省值逐字保持旧 Windows Python simulator broker 行为（192.168.0.80:1885、匿名、上行 QoS0），
+# 即不配置任何 CLOUD_MQTT_* 变量时与历史版本完全一致。
 bridge_default = {
-    'cloud_broker':  '192.168.0.80',
-    'cloud_port':    1885,
-    'cloud_tls':     False,
-    'cloud_username': '',   # 空 = CONNECT 不设 username bit（Python broker 兼容）
-    'cloud_password': '',
-    'device_id':     SIM_CART_ID,
+    'cloud_broker':   os.environ.get('CLOUD_MQTT_HOST', '192.168.0.80'),
+    'cloud_port':     int(os.environ.get('CLOUD_MQTT_PORT', '1885')),
+    'cloud_tls':      _env_bool('CLOUD_MQTT_TLS', False),
+    'cloud_username': os.environ.get('CLOUD_MQTT_USERNAME', ''),   # 空 = CONNECT 不设 username bit（Python broker 兼容）
+    'cloud_password': os.environ.get('CLOUD_MQTT_PASSWORD', ''),
+    'device_id':      CART_ID,
+    # 空 = C++ 自动用 <device_id>-bridge 作为 client id；也可用 CLOUD_MQTT_CLIENT_ID 显式固定，
+    # 避免与云端后端使用相同 client_id 互相踢线。
+    'mqtt_client_id': os.environ.get('CLOUD_MQTT_CLIENT_ID', ''),
     # 根因（探针验证）：Windows 模拟器 broker 对单连接短时间内连发多条 PUBLISH 会
     # 主动断开连接（连发≥2 条告警即被踢，间隔≥200ms 逐条发则稳定）。bridge 突发 7 条
     # 告警时每 2s 被踢一轮，下行 OFF 命令落在断连窗口丢失 → CLEARED 不上报、ACTIVE 持续。
     # 修复：mqtt_cloud_bridge 对 alarm/notify 做队列化限速，逐条间隔发出。
-    # cloud_uplink_qos=0 仍保留（减少 PUBACK 交互，叠加更稳）。
-    'cloud_uplink_qos': 0,
+    # 缺省上行 QoS0 保留（减少 PUBACK 交互，叠加更稳）；正式云端用 env 覆盖为 1。
+    'cloud_uplink_qos': int(os.environ.get('CLOUD_MQTT_UPLINK_QOS', '0')),
+    'cloud_downlink_qos': int(os.environ.get('CLOUD_MQTT_DOWNLINK_QOS', '1')),
     'alarm_publish_interval_ms': 250,
-    'cloud_downlink_qos': 1,
-    'ota_app_topic':     f'cart/{SIM_CART_ID}/ota/app/version',
-    'ota_chassis_topic': f'cart/{SIM_CART_ID}/ota/chassis/version',
-    'ota_status_topic':  f'cart/{SIM_CART_ID}/ota/status',
 }
+
+if CLOUD_TOPIC_PREFIX:
+    # 正式云端：19 个 topic 统一加 cart/<device_id>/ 前缀（含 LWT 状态遗嘱，自动落在授权命名空间）。
+    for _param, _bare in _CLOUD_TOPICS_BARE.items():
+        bridge_default[_param] = CLOUD_TOPIC_PREFIX + _bare
+else:
+    # 旧 Windows 模拟器：仅 3 个 OTA topic 带前缀，其余 topic 参数不传、走 C++ 裸默认。
+    bridge_default.update({
+        'ota_app_topic':     f'cart/{CART_ID}/ota/app/version',
+        'ota_chassis_topic': f'cart/{CART_ID}/ota/chassis/version',
+        'ota_status_topic':  f'cart/{CART_ID}/ota/status',
+    })
 
 # 本地 Kiosk broker（宿主 mosquitto 1883）鉴权参数。
 # 账号口令不写入 git 仓库：docker run 通过 --env-file /etc/roto/mqtt-auth.env
@@ -75,7 +128,7 @@ def generate_launch_description():
         # 底盘 stub：不打开串口，20ms 控制环发 /chassis/status|mode|io_status，
         # 反馈 comm_ok=true / fault_code=0 / estop=false → state_mgr 判定 chassis 在线
         Node(package='driver_chassis_rs485', executable='driver_chassis_stub', name='driver_chassis',
-             parameters=[{'cart_id': SIM_CART_ID}]),
+             parameters=[{'cart_id': CART_ID}]),
         # BMS 模拟：发 /battery/status（SOC~80% / 48V / 25℃）→ state_mgr 自检通过 +
         # state/report 的 battery 有逼真数据；刻意保持健康不触发低电误报。
         # sim_bms_fault:=true 时轮换模拟 6 种 BMS 保护故障，供验证 alarm/notify 链路。
@@ -94,7 +147,7 @@ def generate_launch_description():
         #   要验证"告警→FAULT 降级"联动时改回 true（生产 launch_board 默认 true，安全）。
         # 生产 launch_board 不传这些参数，保持默认 1500ms + 不自动恢复 + 告警降级。
         Node(package='service_state_mgr', executable='state_mgr_node', name='state_mgr',
-             parameters=[{'cart_id': SIM_CART_ID,
+             parameters=[{'cart_id': CART_ID,
                           'heartbeat_timeout_ms': 5000,
                           'fault_auto_recover': True,
                           'fault_auto_recover_grace_ms': 3000,
@@ -110,11 +163,12 @@ def generate_launch_description():
              parameters=[{'target_nodes': ['/state_mgr', '/app_order_task']}]),
         # time_sync：主动上行 cmd/time_sync_req + 消费 cmd/time_sync_resp 计算时钟 offset
         Node(package='service_time_sync', executable='time_sync_node', name='time_sync',
-             parameters=[{'cart_id': SIM_CART_ID}]),
+             parameters=[{'cart_id': CART_ID}]),
 
         # ---- App 层 ----
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
-             parameters=[{'sim_fail_all_actions': LaunchConfiguration('sim_order_fail_all'),
+             parameters=[{'cart_id': CART_ID,
+                          'sim_fail_all_actions': LaunchConfiguration('sim_order_fail_all'),
                           'sim_fail_random_prob': LaunchConfiguration('sim_order_fail_prob')}]),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn',
              parameters=[{'sim_bms_republish_interval_ms': 10000}]),
