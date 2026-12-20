@@ -68,7 +68,8 @@ roto_mobile_sales_cart_ws/
 ├── scripts/build.sh         # colcon 构建入口
 └── docs/
     ├── 00-接口裁决.md        # 两文档 6 处冲突的定稿结论
-    └── 01-契约清单.md        # topic/service/MQTT 映射与字段口径
+    ├── 01-契约清单.md        # topic/service/MQTT 映射与字段口径
+    └── 02-RFID驱动实现方案.md # driver_rfid 架构/状态机/真机实测（115200）/部署；§14 阶段二：结算软门控+Alarm+授权标签持久化+Runbook
 ```
 
 ## 路径约定（源码仓 ≠ 运行时根）

@@ -10,6 +10,7 @@ OTA 重启兼容:
 """
 import os
 from launch import LaunchDescription
+from launch.conditions import IfCondition
 from launch_ros.actions import Node
 from launch.substitutions import LaunchConfiguration
 from launch.actions import DeclareLaunchArgument
@@ -19,6 +20,13 @@ OTA_DIR   = "/opt/roto_ws/data/ota"
 PARAMS    = os.path.join(OTA_DIR, "params.yaml")
 
 DEFAULT_CART_ID = 'cart-0000001'
+
+# RFID 读写器（UHFReader288 类，厂家 ARM64 libUHFReader.so）：
+# RK3588 经 CH340 USB 转 RS232 枚举为 /dev/ttyUSB10。
+# 实测（2026-12-20 本机）该读写器固件波特率为 115200（57600 时 OpenComPort=0x30
+# 无应答，115200 正常盘存）；厂家编码 115200=6 / 57600=5。
+# 若现场某台车确为 57600，设环境变量 RFID_BAUDRATE=57600 即可覆盖，无需改代码。
+RFID_BAUDRATE = int(os.environ.get('RFID_BAUDRATE', '115200'))
 
 # 云端设备身份：缺省仍是旧模拟器的 cart-0000001；/etc/roto/mqtt-auth.env 配置
 # CLOUD_MQTT_DEVICE_ID=MC-TEST-001 后，整车 cart_id（payload 头部）统一切换。
@@ -33,6 +41,25 @@ def _env_bool(name, default):
     if val is None:
         return default
     return val.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+# 无硬件联调时可设 RFID_DRY_RUN=true，节点用固定模拟标签走通 /rfid/session → /cloud/rfid
+RFID_DRY_RUN = _env_bool('RFID_DRY_RUN', False)
+
+# 中间帧（is_final=false）省流开关与节流间隔（秒）：
+# 弱网/蜂窝现场可设 RFID_PUBLISH_INTERMEDIATE=false，取货窗口内不盘存、只发 1 条 FINAL；
+# 或调大 RFID_MIDDLE_FRAME_INTERVAL_SEC（节点默认 1.0s，30s 窗口最多约 30 条中间帧）。
+RFID_PUBLISH_INTERMEDIATE = _env_bool('RFID_PUBLISH_INTERMEDIATE', True)
+RFID_MIDDLE_FRAME_INTERVAL_SEC = float(
+    os.environ.get('RFID_MIDDLE_FRAME_INTERVAL_SEC', '1.0'))
+
+# RFID 结算软门控（阶段二）：true（默认）= ACTION_UNLOCK 动作的乐观中间态
+# （UNLOCKED/DOOR_CLOSED/PICKED_UP）不提前置终态，成功数量以 /cloud/rfid FINAL
+# 权威裁决为准；读写器静默、FINAL 缺失时由 RFID_FINAL_TIMEOUT_SEC 兜底把动作转
+# UNKNOWN 并发 RFID_UNSTABLE 告警，保证任务仍可收尾回 IDLE。
+# 现场如需临时回退阶段一"执行器乐观终态"语义，设 RFID_SETTLEMENT_GATE_ENABLED=false。
+RFID_SETTLEMENT_GATE_ENABLED = _env_bool('RFID_SETTLEMENT_GATE_ENABLED', True)
+RFID_FINAL_TIMEOUT_SEC = float(os.environ.get('RFID_FINAL_TIMEOUT_SEC', '60'))
 
 
 # 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
@@ -116,6 +143,10 @@ def generate_launch_description():
                                           '仲裁后统一输出 /cmd_vel 给底盘。勿设为 /cmd_vel——会与 state_mgr '
                                           '形成双发布者冲突。仅在单独跑 driver_remote 做协议联调（不启动 state_mgr）'
                                           '时才用 /cmd_vel 直通。'),
+        DeclareLaunchArgument('rfid_enabled', default_value='true',
+                              description='是否启动 UHF RFID 读写器驱动 driver_rfid（/dev/ttyUSB10, 默认 115200 RS232，可用 RFID_BAUDRATE 覆盖）'),
+        DeclareLaunchArgument('rfid_serial_port', default_value='/dev/ttyUSB10',
+                              description='UHF RFID 读写器 RS232 串口（RK3588 当前枚举为 ttyUSB10）'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
@@ -137,6 +168,20 @@ def generate_launch_description():
         # 语音播报：RS485 BY-E001；dry_run=false，串口打开失败会抛错告警
         Node(package='driver_audio', executable='driver_audio_node', name='driver_audio',
              parameters=[{'dry_run': False}]),
+        # UHF RFID：厂家 ARM64 SDK（libUHFReader.so）+ RS232 /dev/ttyUSB10 57600。
+        # 解锁后由 app_order_task 发 /rfid/session/start，本节点立即盘存：
+        # 空闲轮询维护开门前 baseline → 窗口中间帧 → 多轮确认最终帧 → /cloud/rfid。
+        # 串口打开失败节点不退出，后台退避重连（支持 USB 热插/读写器晚上电）。
+        Node(package='driver_rfid', executable='driver_rfid_node', name='driver_rfid',
+             condition=IfCondition(LaunchConfiguration('rfid_enabled')),
+             parameters=[{
+                 'serial_port': LaunchConfiguration('rfid_serial_port'),
+                 'baudrate': RFID_BAUDRATE,
+                 'cart_id': CART_ID,
+                 'dry_run': RFID_DRY_RUN,
+                 'publish_intermediate_frames': RFID_PUBLISH_INTERMEDIATE,
+                 'middle_frame_interval_sec': RFID_MIDDLE_FRAME_INTERVAL_SEC,
+             }]),
 
         # ---- Service 层 ----
         # state_mgr：整车状态机 + 指令仲裁（/remote/cmd RC > /motion/command CLOUD
@@ -155,8 +200,15 @@ def generate_launch_description():
              parameters=[{'target_nodes': ['/state_mgr', '/app_order_task']}]),
 
         # ---- App 层 ----
+        # rfid_external_enabled=True：解锁后发 /rfid/session/start 由 driver_rfid 真实盘存，
+        # 不再使用节点内置 mock RfidInventory（仿真 launch_board_sim 仍保持默认 false）。
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
-             parameters=[{'cart_id': CART_ID}]),
+             parameters=[{
+                 'cart_id': CART_ID,
+                 'rfid_external_enabled': True,
+                 'rfid_settlement_gate_enabled': RFID_SETTLEMENT_GATE_ENABLED,
+                 'rfid_final_timeout_sec': RFID_FINAL_TIMEOUT_SEC,
+             }]),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
 
         # ota_app: 统一节点名为 app_ota_manager (之前 launch 叫 service_ota_app,

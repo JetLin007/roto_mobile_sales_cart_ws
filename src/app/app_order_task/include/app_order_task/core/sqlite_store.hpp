@@ -31,7 +31,7 @@ namespace core {
 // 持久化目标：崩溃重启后恢复账本快照 + 墓碑集合，让云端 cmd/query 能查到
 // 完整对账（架构 §6.7 "主控查本地持久化账本，返回 task/event 全量"）。
 //
-// Schema（单表存任务 + 单表存墓碑；actions 数组序列化为手写 JSON）：
+// Schema（任务表 + 墓碑表 + 动作授权标签表；actions 数组序列化为手写 JSON）：
 //   CREATE TABLE IF NOT EXISTS tasks (
 //     task_id TEXT PRIMARY KEY,
 //     tombstoned INTEGER NOT NULL DEFAULT 0,
@@ -43,6 +43,15 @@ namespace core {
 //   CREATE TABLE IF NOT EXISTS tombstones (
 //     task_id TEXT PRIMARY KEY
 //   );
+//   CREATE TABLE IF NOT EXISTS action_authorized_tags (
+//     task_id TEXT NOT NULL,
+//     action_id TEXT NOT NULL,
+//     tag TEXT NOT NULL,
+//     PRIMARY KEY (task_id, action_id, tag)
+//   );
+// 授权标签独立成表（而非塞 actions_json）：它来自下单 OrderCommand.params，
+// TaskAction.msg 不含该字段；随 upsert_task 在同一事务内全量替换，崩溃恢复后
+// RFID FINAL 仍可做标签级裁决，不必退化为 verdict 粗裁。
 //
 // 并发：内部 mutex + sqlite3 单连接 WAL 模式；所有写走事务
 // （BEGIN IMMEDIATE … COMMIT），保证原子性（经验 1231414）。

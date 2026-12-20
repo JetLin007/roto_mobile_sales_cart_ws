@@ -16,6 +16,8 @@
 #include "robot_msgs/msg/order_cancel.hpp"
 #include "robot_msgs/msg/order_command.hpp"
 #include "robot_msgs/msg/peripheral_result.hpp"
+#include "robot_msgs/msg/rfid_diff.hpp"
+#include "robot_msgs/msg/rfid_inventory.hpp"
 #include "robot_msgs/msg/task_action.hpp"
 #include "app_order_task/core/order_book.hpp"
 #include "app_order_task/core/sqlite_store.hpp"
@@ -254,4 +256,71 @@ TEST(SqliteStore, NullStoreFallsBackToMemory) {
   EXPECT_EQ(acc.outcome, OrderBook::AcceptOutcome::ACCEPTED);
   EXPECT_EQ(book.size(), 1u);
   EXPECT_FALSE(book.restore_from_store());  // 无 store → 返回 false 不抛异常
+}
+
+// ---- 6. 授权 RFID 标签持久化：重启恢复后标签级裁决仍然生效（阶段二）----
+TEST(SqliteStore, AuthorizedTagsPersistAndRestore) {
+  cleanup_db();
+  {
+    SqliteStore s;
+    ASSERT_TRUE(s.open(kDb));
+    OrderBook book(&s);
+
+    robot_msgs::msg::OrderCommand c;
+    c.task_id = "t-rfid";
+    c.order_id = "o-rfid";
+    robot_msgs::msg::OrderAction a;
+    a.action_id = "a1";
+    a.action_type = robot_msgs::msg::OrderAction::ACTION_UNLOCK;
+    a.target = robot_msgs::msg::OrderAction::TARGET_MERCHANDISE_CABINET;
+    a.cabinet_id = "MERCH-01";
+    a.params.qty = 1;
+    // 含小写与重复项，验证 record_order 归一化去重后落盘
+    a.params.authorized_rfid_list = {"RFID_M_001", "rfid_m_002", "RFID_M_001"};
+    c.actions.push_back(a);
+
+    ASSERT_EQ(book.record_order(c, 1000).outcome, OrderBook::AcceptOutcome::ACCEPTED);
+    s.close();
+  }
+
+  // 模拟进程重启：新 store + 新 OrderBook 从同一 db 恢复
+  {
+    SqliteStore s;
+    ASSERT_TRUE(s.open(kDb));
+    OrderBook book2(&s);
+    ASSERT_TRUE(book2.restore_from_store());
+
+    const TaskRecord * rec = book2.find("t-rfid");
+    ASSERT_NE(rec, nullptr);
+    auto it = rec->authorized_tags_by_action.find("a1");
+    ASSERT_NE(it, rec->authorized_tags_by_action.end());
+    ASSERT_EQ(it->second.size(), 2u);
+    EXPECT_EQ(it->second[0], "RFID_M_001");
+    EXPECT_EQ(it->second[1], "RFID_M_002");
+
+    // 恢复后标签级归因仍可用：外单 FOREIGN 被拿 → UNKNOWN（而非无清单退化粗裁）
+    robot_msgs::msg::RfidInventory inv;
+    inv.task_id = "t-rfid";
+    inv.action_ids = {"a1"};
+    inv.action_id = "a1";
+    inv.cabinet_id = "MERCH-01";
+    inv.is_final = true;
+    inv.verification_result = robot_msgs::msg::RfidInventory::VR_MATCH;
+    inv.baseline_tags = {"RFID_M_001", "FOREIGN"};
+    inv.current_tags = {"RFID_M_001"};
+    robot_msgs::msg::RfidDiff d;
+    d.rfid_code = "FOREIGN";
+    d.status = robot_msgs::msg::RfidDiff::STATUS_TAKEN;
+    inv.diff_tags.push_back(d);
+
+    auto rr = book2.apply_rfid_inventory(inv);
+    EXPECT_TRUE(rr.found);
+    EXPECT_TRUE(rr.changed);
+    EXPECT_EQ(book2.find("t-rfid")->actions[0].status, TA::ST_UNKNOWN);
+    ASSERT_EQ(rr.alarms.size(), 1u);
+    EXPECT_EQ(rr.alarms[0].code, "RFID_UNSTABLE");
+
+    s.close();
+  }
+  cleanup_db();
 }

@@ -468,7 +468,17 @@ private:
     publish_mqtt(task_event_topic_, service_cloud_comm::core::encode_task_event(*msg), uplink_qos_);
   }
   void cloud_rfid_callback(const robot_msgs::msg::RfidInventory::SharedPtr msg) {
-    publish_mqtt(rfid_topic_, service_cloud_comm::core::encode_rfid_inventory(*msg), uplink_qos_);
+    // FINAL 帧（is_final=true, 全量标签 + verdict）设 MQTT retain=true：
+    //   broker 会把最近一次 FINAL 作为 topic 的 retained message 保存，任何订阅方
+    //   （云端 UI、模拟器、排障工具）重新连接后立刻收到，无需等下一个盘点会话。
+    //   中间帧（is_final=false）不 retain，避免 broker 上堆积一串瞬时快照。
+    // 其他上行 topic（state_report/alarm/notify/task/event/...）均为周期性或高频事件，
+    //   UI 很快能看到新值；其中 ota_status/voice_library 还有 resend_last_* 补发机制，
+    //   均无需 retain。
+    publish_mqtt(rfid_topic_,
+                 service_cloud_comm::core::encode_rfid_inventory(*msg),
+                 uplink_qos_,
+                 /*retain=*/msg->is_final);
   }
   void cloud_alarm_callback(const robot_msgs::msg::AlarmEvent::SharedPtr msg) {
     // 不直接 publish：突发多条告警会触发 broker 速率限制被踢。先入队，由
@@ -582,10 +592,12 @@ private:
     publish_mqtt(state_report_topic_, service_cloud_comm::core::encode_cart_state(s), uplink_qos_);
   }
 
-  void publish_mqtt(const std::string & topic, const json & j, int qos) {
+  void publish_mqtt(const std::string & topic, const json & j, int qos,
+                    bool retain = false) {
     try {
       auto msg = mqtt::make_message(topic, j.dump());
       msg->set_qos(qos);
+      msg->set_retained(retain);
       mqtt_client_->publish(msg);
     } catch (const std::exception & e) {
       if (!publish_error_logged_.exchange(true)) {

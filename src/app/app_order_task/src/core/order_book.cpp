@@ -8,6 +8,7 @@
 #include "app_order_task/core/sqlite_store.hpp"  // 持久化（store_ 非空时生效）
 
 #include <algorithm>
+#include <cctype>
 
 namespace app_order_task {
 namespace core {
@@ -16,13 +17,45 @@ using TA = robot_msgs::msg::TaskAction;
 using PR = robot_msgs::msg::PeripheralResult;
 using CR = robot_msgs::msg::CancelResult;
 using OC = robot_msgs::msg::OrderCancel;
+using RI = robot_msgs::msg::RfidInventory;
+using RD = robot_msgs::msg::RfidDiff;
 
 // 错误码取自 robot_msgs/ErrorCode.msg 字典
 namespace err {
 constexpr const char * CANCELLED = "CANCELLED";
 constexpr const char * EXPIRED = "EXPIRED";
 constexpr const char * TASK_NOT_FOUND = "TASK_NOT_FOUND";
+// RFID 事后裁决（ErrorCode.msg L13-14）
+constexpr const char * PICKUP_UNVERIFIED = "PICKUP_UNVERIFIED";  // 可信少拿
+constexpr const char * RFID_UNSTABLE = "RFID_UNSTABLE";          // 错拿/多拿/证据矛盾
 }  // namespace err
+
+using TagSet = std::unordered_set<std::string>;
+
+// RFID 码归一化：与 driver_rfid 的 normalize_epc 同口径（去空白/冒号/连字符/
+// 0x 前缀并转大写），保证订单侧小写或带分隔符的授权码能与盘存 EPC 对齐。
+static std::string normalize_rfid_tag(std::string raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (char ch : raw) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (std::isspace(uc) || ch == ':' || ch == '-') continue;
+    out.push_back(static_cast<char>(std::toupper(uc)));
+  }
+  // 去分隔符后形如 "0XE200..."，剥掉常见 0X 前缀
+  if (out.size() >= 2 && out[0] == '0' && out[1] == 'X') out.erase(0, 2);
+  return out;
+}
+
+static TagSet to_tag_set(const std::vector<std::string> & tags) {
+  TagSet s;
+  s.reserve(tags.size());
+  for (const auto & t : tags) {
+    std::string n = normalize_rfid_tag(t);
+    if (!n.empty()) s.insert(std::move(n));
+  }
+  return s;
+}
 
 // ---- TaskRecord ----
 bool TaskRecord::all_final() const {
@@ -157,6 +190,16 @@ OrderBook::AcceptResult OrderBook::record_order(
       ta.pending_qty = 0;
     }
     enforce_quantity_invariant(ta);
+    // 缓存该动作的授权 RFID 清单（归一化去重），供 RFID FINAL 标签级裁决。
+    // 仅内存态：不随 TaskAction 落 SQLite，重启恢复后为空并退化为 verdict 粗裁。
+    std::vector<std::string> auth_tags;
+    TagSet auth_seen;
+    auth_tags.reserve(a.params.authorized_rfid_list.size());
+    for (const auto & tag : a.params.authorized_rfid_list) {
+      std::string n = normalize_rfid_tag(tag);
+      if (!n.empty() && auth_seen.insert(n).second) auth_tags.push_back(std::move(n));
+    }
+    rec.authorized_tags_by_action[ta.action_id] = std::move(auth_tags);
     rec.actions.push_back(std::move(ta));
   }
 
@@ -334,6 +377,35 @@ OrderBook::ApplyResult OrderBook::apply_result(
   if (a.is_final && a.status != res.status) {
     return r;  // 翻转请求：拒绝
   }
+
+  // 软门控（阶段二）：RFID 托管动作在 FINAL 权威裁决前，执行器回流的"乐观终态"
+  // （UNLOCKED/DOOR_CLOSED/PICKED_UP）只刷新 status/stage/progress 展示，
+  // 不采纳其 success/failed 数量、不置 is_final。数量结算权交给 RFID FINAL 或
+  // 超时兜底，避免"解锁即 success=qty 且 all_final"导致 task/event 提前谎报完成。
+  // 真实失败终态（FAILED 等）不走门控，仍按常规路径立即结算。
+  if (rec.rfid_gated_actions.count(a.action_id) > 0 && !a.is_final &&
+      (res.status == TA::ST_UNLOCKED || res.status == TA::ST_DOOR_CLOSED ||
+       res.status == TA::ST_PICKED_UP)) {
+    const uint8_t prev_status = a.status;
+    const int16_t prev_progress = a.progress;
+    const std::string prev_stage = a.stage;
+    a.status = res.status;
+    if (!res.stage.empty()) a.stage = res.stage;
+    a.progress = res.progress;
+    a.is_final = false;  // 显式保持非终态
+    enforce_quantity_invariant(a);
+    const bool changed = (prev_status != a.status) || (prev_progress != a.progress) ||
+                         (prev_stage != a.stage);
+    if (changed) {
+      ++rec.event_version;
+      if (store_) store_->upsert_task(rec);
+    }
+    r.changed = changed;
+    r.event_version = rec.event_version;
+    r.all_final = rec.all_final();
+    return r;
+  }
+
   const bool was_final = a.is_final;
   const uint8_t prev_status = a.status;
 
@@ -346,6 +418,289 @@ OrderBook::ApplyResult OrderBook::apply_result(
     if (store_) store_->upsert_task(rec);  // 落盘：外设结果回流后快照变化
   }
 
+  r.changed = changed;
+  r.event_version = rec.event_version;
+  r.all_final = rec.all_final();
+  return r;
+}
+
+// =============================================================================
+// RFID 最终盘点裁决（/cloud/rfid is_final=true，协议 §2.2.14 / §4.7）
+// -----------------------------------------------------------------------------
+// 这是"事后权威核验层"：真实取货窗口约 30s，晚于模拟执行器的秒级终态，因此
+// 允许覆盖 DOOR_CLOSED/PICKED_UP 等非用户终决；但 CANCELLED/EXPIRED 属于用户/
+// 系统终决，RFID 帧不得翻转。所有判定只依赖本帧 + 账本授权清单，不依赖节点上
+// 的临时 RFID 会话上下文（节点可能重启、上下文可能已被清理）。
+// =============================================================================
+OrderBook::ApplyRfidResult OrderBook::apply_rfid_inventory(const RI & inv) {
+  ApplyRfidResult r;
+  // 闸 1：中间扫描帧差异不稳定，绝不进账本（node 层同样挡一次）
+  if (!inv.is_final) return r;
+
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = tasks_.find(inv.task_id);
+  if (it == tasks_.end()) return r;  // 未知任务：安全忽略（found=false）
+  r.found = true;
+  TaskRecord & rec = it->second;
+
+  // 目标动作：action_ids 承载同柜一次盘点对应的多个动作；为空时降级到 action_id
+  std::vector<std::string> target_ids = inv.action_ids;
+  if (target_ids.empty() && !inv.action_id.empty()) target_ids.push_back(inv.action_id);
+
+  // ---- 帧级事实集合（全部归一化）----
+  const TagSet baseline = to_tag_set(inv.baseline_tags);
+  const TagSet current = to_tag_set(inv.current_tags);
+  TagSet diff_taken, diff_added;
+  bool diff_status_invalid = false;
+  for (const auto & d : inv.diff_tags) {
+    std::string code = normalize_rfid_tag(d.rfid_code);
+    if (code.empty()) {
+      diff_status_invalid = true;
+      continue;
+    }
+    if (d.status == RD::STATUS_TAKEN) {
+      diff_taken.insert(std::move(code));
+    } else if (d.status == RD::STATUS_ADDED) {
+      diff_added.insert(std::move(code));
+    } else {
+      diff_status_invalid = true;  // 未知 diff.status 枚举值
+    }
+  }
+
+  // 由 baseline/current 客观推导集合差，作为自洽性基准
+  TagSet gone;      // baseline - current（客观消失）
+  TagSet appeared;  // current - baseline（客观新增）
+  for (const auto & t : baseline) {
+    if (current.find(t) == current.end()) gone.insert(t);
+  }
+  for (const auto & t : current) {
+    if (baseline.find(t) == baseline.end()) appeared.insert(t);
+  }
+
+  // 自洽性：diff_tags 必须与集合差完全一致。真实驱动由同一 diff_sets() 生成，
+  // 必然成立；外部模拟器/云端转发若出现矛盾，整帧按不可信处理。
+  const bool inconsistent = diff_status_invalid ||
+                            diff_taken != gone || diff_added != appeared;
+
+  // ---- 解析目标动作并汇总同柜组授权标签并集 U ----
+  struct Target {
+    robot_msgs::msg::TaskAction * action;
+    const std::vector<std::string> * auth;  // 为空 = 该动作无授权清单
+  };
+  std::vector<Target> targets;
+  TagSet authorized_union;
+  for (const auto & aid : target_ids) {
+    auto ait = std::find_if(rec.actions.begin(), rec.actions.end(),
+                            [&](const TA & a) { return a.action_id == aid; });
+    if (ait == rec.actions.end()) continue;  // 未知 action_id：跳过
+    ++r.target_actions;
+    // 用户/系统终决不被 RFID 事后帧翻转（数量也不改）
+    if (ait->status == TA::ST_CANCELLED || ait->status == TA::ST_EXPIRED) continue;
+
+    const std::vector<std::string> * auth = nullptr;
+    auto mit = rec.authorized_tags_by_action.find(aid);
+    if (mit != rec.authorized_tags_by_action.end()) auth = &mit->second;
+    if (auth != nullptr) {
+      for (const auto & t : *auth) authorized_union.insert(t);
+    }
+    targets.push_back(Target{&*ait, auth});
+  }
+
+  // 外单标签：客观消失但不属于本柜组任一动作的授权清单（错拿/柜外商品）。
+  // 注意：仅当组内至少存在一份授权清单时"外单"概念才成立；若全部目标动作都
+  // 没有授权清单（仿真单/云端未下发），U 为空，不能把所有消失标签都判成外单，
+  // 此时退化为纯 verdict 粗裁（见下方 n_authorized==0 分支）。
+  const bool has_any_manifest = !authorized_union.empty();
+  TagSet foreign_taken;
+  if (has_any_manifest) {
+    for (const auto & t : gone) {
+      if (authorized_union.find(t) == authorized_union.end()) foreign_taken.insert(t);
+    }
+  }
+
+  // 硬性可疑条件：帧矛盾 / 云端判定 MISMATCH / 外单被取走 / 出现新增（多拿或混入）。
+  // ADDED 客观异常不依赖授权清单，始终算脏；外单仅在有授权基准时参与裁决。
+  const bool hard_dirty = inconsistent ||
+                          inv.verification_result == RI::VR_MISMATCH ||
+                          !foreign_taken.empty() || !appeared.empty();
+
+  bool changed = false;
+  for (const Target & tgt : targets) {
+    TA & a = *tgt.action;
+    const uint32_t req = static_cast<uint32_t>(a.requested_qty);
+    const size_t n_authorized = (tgt.auth != nullptr) ? tgt.auth->size() : 0;
+
+    // 该动作授权标签中客观从 baseline 消失的数量
+    size_t n_taken_authorized = 0;
+    if (tgt.auth != nullptr) {
+      for (const auto & tag : *tgt.auth) {
+        if (gone.find(tag) != gone.end()) ++n_taken_authorized;
+      }
+    }
+
+    uint8_t new_status = a.status;
+    uint16_t new_success = a.success_qty;
+    uint16_t new_failed = a.failed_qty;
+    uint16_t new_cancelled = a.cancelled_qty;
+    std::string new_error = a.error_code;
+
+    if (n_authorized == 0) {
+      // 退化路径：订单未携带授权 RFID 清单（仿真单/云端未下发）。不做标签归因，
+      // 只按整帧 verdict 粗裁：MATCH 确认全量取货；PARTIAL/MISMATCH/矛盾一律
+      // UNKNOWN 挂起，宁可转人工也不虚报成功。
+      if (hard_dirty || inv.verification_result != RI::VR_MATCH) {
+        new_status = TA::ST_UNKNOWN;
+        new_success = 0;
+        new_failed = 0;
+        new_cancelled = 0;
+        new_error = err::RFID_UNSTABLE;
+      } else {
+        new_status = TA::ST_PICKED_UP;
+        new_success = static_cast<uint16_t>(req);
+        new_failed = 0;
+        new_cancelled = 0;
+        new_error.clear();
+      }
+    } else if (hard_dirty) {
+      // 错拿/多拿/证据矛盾：整柜证据不可信 → UNKNOWN 转人工/售后；
+      // 可归因到本动作的授权已取标签计入 success，残量由恒等式归入 unknown。
+      new_status = TA::ST_UNKNOWN;
+      new_success = static_cast<uint16_t>(
+          std::min(req, static_cast<uint32_t>(n_taken_authorized)));
+      new_failed = 0;
+      new_cancelled = 0;
+      new_error = err::RFID_UNSTABLE;
+    } else if (n_taken_authorized >= n_authorized) {
+      // 干净帧且授权商品全部取走 → 权威确认 PICKED_UP（覆盖执行器中间终态）
+      new_status = TA::ST_PICKED_UP;
+      new_success = static_cast<uint16_t>(req);
+      new_failed = 0;
+      new_cancelled = 0;
+      new_error.clear();
+    } else {
+      // 无外单/新增/矛盾，仅授权标签缺失 → 可信少拿（含一件未取）：
+      // FAILED + PICKUP_UNVERIFIED，success=已取授权数，failed=缺失数（恒等式夹取）
+      new_status = TA::ST_FAILED;
+      new_success = static_cast<uint16_t>(
+          std::min(req, static_cast<uint32_t>(n_taken_authorized)));
+      const uint32_t missing =
+          static_cast<uint32_t>(n_authorized - n_taken_authorized);
+      new_failed = static_cast<uint16_t>(std::min(req, missing));
+      new_cancelled = 0;
+      new_error = err::PICKUP_UNVERIFIED;
+    }
+
+    // 写入裁决并锁数量恒等式（is_final=true → pending=0，残量入 unknown_qty）
+    const TA before = a;  // 幂等比较基准：同一 FINAL 重放不得产生版本递增
+    a.status = new_status;
+    a.success_qty = new_success;
+    a.failed_qty = new_failed;
+    a.cancelled_qty = new_cancelled;
+    a.is_final = true;
+    a.unexecuted = false;
+    a.error_code = std::move(new_error);
+    enforce_quantity_invariant(a);
+
+    bool action_changed = false;
+    if (a.status != before.status || a.success_qty != before.success_qty ||
+        a.failed_qty != before.failed_qty || a.cancelled_qty != before.cancelled_qty ||
+        a.pending_qty != before.pending_qty || a.unknown_qty != before.unknown_qty ||
+        a.is_final != before.is_final || a.unexecuted != before.unexecuted ||
+        a.error_code != before.error_code) {
+      action_changed = true;
+      changed = true;
+    }
+
+    // 仅在动作本次确实落入异常终态时产生告警描述；FINAL 重放（无变化）不重复产生。
+    if (action_changed && a.status == TA::ST_UNKNOWN) {
+      std::string why = "RFID 核验未通过";
+      if (inconsistent) {
+        why = "盘点 diff 与基线/当前集合差不一致（证据矛盾）";
+      } else if (inv.verification_result == RI::VR_MISMATCH) {
+        why = "云端核验结论 MISMATCH";
+      } else if (!foreign_taken.empty()) {
+        why = "检测到外单/未授权标签被取走（错拿）";
+      } else if (!appeared.empty()) {
+        why = "检测到未授权新增标签（多拿/混入）";
+      }
+      r.alarms.push_back(RfidAlarmHint{
+          a.action_id, err::RFID_UNSTABLE, 2,
+          "RFID 结算异常，动作转人工/售后: task=" + inv.task_id +
+              " action=" + a.action_id + " cabinet=" + inv.cabinet_id + "，原因: " + why});
+    } else if (action_changed && a.status == TA::ST_FAILED &&
+               a.error_code == err::PICKUP_UNVERIFIED) {
+      r.alarms.push_back(RfidAlarmHint{
+          a.action_id, err::PICKUP_UNVERIFIED, 1,
+          "RFID 核验为可信少拿: task=" + inv.task_id + " action=" + a.action_id +
+              " cabinet=" + inv.cabinet_id + "，确认成功 " +
+              std::to_string(a.success_qty) + "/" + std::to_string(req) +
+              "，缺失 " + std::to_string(a.failed_qty)});
+    }
+  }
+
+  if (changed) {
+    ++rec.event_version;
+    if (store_) store_->upsert_task(rec);  // 落盘：RFID 裁决后快照变化需持久化
+  }
+  r.changed = changed;
+  r.event_version = rec.event_version;
+  r.all_final = rec.all_final();
+  return r;
+}
+
+// =============================================================================
+// RFID 软门控：登记托管动作
+// =============================================================================
+bool OrderBook::enable_rfid_gate(const std::string & task_id,
+                                 const std::vector<std::string> & action_ids) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = tasks_.find(task_id);
+  if (it == tasks_.end()) return false;
+  for (const auto & aid : action_ids) {
+    if (!aid.empty()) it->second.rfid_gated_actions.insert(aid);
+  }
+  return true;
+}
+
+// =============================================================================
+// RFID FINAL 超时兜底：未终结的门控动作 → UNKNOWN + RFID_UNSTABLE
+// =============================================================================
+OrderBook::RfidTimeoutResult OrderBook::apply_rfid_gate_timeout(const std::string & task_id) {
+  RfidTimeoutResult r;
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = tasks_.find(task_id);
+  if (it == tasks_.end()) return r;
+  r.found = true;
+  TaskRecord & rec = it->second;
+
+  bool changed = false;
+  for (auto & a : rec.actions) {
+    if (rec.rfid_gated_actions.find(a.action_id) == rec.rfid_gated_actions.end()) continue;
+    if (a.is_final) continue;  // 已由 RFID/取消/失败终结，不重复兜底
+
+    const TA before = a;
+    a.status = TA::ST_UNKNOWN;
+    a.is_final = true;
+    a.unexecuted = false;
+    a.error_code = err::RFID_UNSTABLE;
+    enforce_quantity_invariant(a);
+
+    if (a.status != before.status || a.success_qty != before.success_qty ||
+        a.failed_qty != before.failed_qty || a.pending_qty != before.pending_qty ||
+        a.unknown_qty != before.unknown_qty || a.is_final != before.is_final ||
+        a.error_code != before.error_code) {
+      changed = true;
+      r.alarms.push_back(RfidAlarmHint{
+          a.action_id, err::RFID_UNSTABLE, 2,
+          "RFID FINAL 等待超时且未收到有效结算帧，动作转人工/售后: task=" + task_id +
+              " action=" + a.action_id + " cabinet=" + a.cabinet_id});
+    }
+  }
+
+  if (changed) {
+    ++rec.event_version;
+    if (store_) store_->upsert_task(rec);
+  }
   r.changed = changed;
   r.event_version = rec.event_version;
   r.all_final = rec.all_final();

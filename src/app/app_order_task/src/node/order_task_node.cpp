@@ -20,12 +20,15 @@
 #include "app_order_task/core/order_book.hpp"
 #include "app_order_task/core/sqlite_store.hpp"
 
+#include "robot_msgs/msg/alarm_event.hpp"
 #include "robot_msgs/msg/cancel_result.hpp"
 #include "robot_msgs/msg/cart_state.hpp"
 #include "robot_msgs/msg/command_ack.hpp"
+#include "robot_msgs/msg/order_action.hpp"
 #include "robot_msgs/msg/device_command.hpp"
 #include "robot_msgs/msg/rfid_diff.hpp"
 #include "robot_msgs/msg/rfid_inventory.hpp"
+#include "robot_msgs/msg/rfid_session.hpp"
 #include "robot_msgs/msg/local_order_cancel.hpp"
 #include "robot_msgs/msg/local_order_start.hpp"
 #include "robot_msgs/msg/order_cancel.hpp"
@@ -38,8 +41,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using robot_msgs::msg::CommandAck;
@@ -47,6 +55,7 @@ using robot_msgs::msg::DeviceCommand;
 using robot_msgs::msg::LocalOrderCancel;
 using robot_msgs::msg::RfidDiff;
 using robot_msgs::msg::RfidInventory;
+using robot_msgs::msg::RfidSession;
 using robot_msgs::msg::LocalOrderStart;
 using robot_msgs::msg::OrderCancel;
 using robot_msgs::msg::OrderCommand;
@@ -92,11 +101,37 @@ class OrderTaskNode : public rclcpp::Node {
     this->declare_parameter<std::vector<std::string>>("allowed_skus",
                                                        std::vector<std::string>{});
 
+    // ---- RFID 真实驱动开关 ----
+    // false（默认，仿真/无 RFID 环境）：解锁后发内置 mock RfidInventory 到 /cloud/rfid；
+    // true（板端 launch_board）：解锁后发 RfidSession 到 /rfid/session/start，
+    //   由 driver_rfid 节点完成真实盘存、差异计算并发布 /cloud/rfid 最终帧。
+    this->declare_parameter<bool>("rfid_external_enabled", false);
+    rfid_external_enabled_ = this->get_parameter("rfid_external_enabled").as_bool();
+
+    // ---- RFID 软门控（阶段二）----
+    // rfid_settlement_gate_enabled=true（默认）：柜类 ACTION_UNLOCK 动作的数量与终态
+    // 以 RFID FINAL 权威裁决为准；执行器回流的 UNLOCKED/DOOR_CLOSED/PICKED_UP 仅刷新
+    // 进度，不提前结算 success/is_final。false=回退阶段一行为（执行器回流即可终态，
+    // RFID FINAL 仍做权威覆盖）。
+    this->declare_parameter<bool>("rfid_settlement_gate_enabled", true);
+    rfid_gate_enabled_ = this->get_parameter("rfid_settlement_gate_enabled").as_bool();
+    // FINAL 兜底超时：从接单起计时，超时仍未终结的门控动作置 UNKNOWN+RFID_UNSTABLE
+    // 并告警，避免读写器静默（基线失败/FINAL 五轮全败时驱动不发结算帧）导致任务挂死。
+    // 真实驱动会话默认 30s 窗口 + 5 轮确认（单轮约 3s），故默认 60s。
+    this->declare_parameter<double>("rfid_final_timeout_sec", 60.0);
+    rfid_final_timeout_ms_ = static_cast<int64_t>(
+        this->get_parameter("rfid_final_timeout_sec").as_double() * 1000.0);
+
     // ---- 发布者 ----
     pub_ack_ = this->create_publisher<CommandAck>("/cmd/ack", 10);
     pub_event_ = this->create_publisher<TaskEvent>("/task/event", 10);
     // /cloud/rfid：解锁完成后的模拟盘点 → service_cloud_comm 转 rfid/inventory
     pub_rfid_ = this->create_publisher<RfidInventory>("/cloud/rfid", 10);
+    // /rfid/session/start：真实 RFID 驱动的盘点会话触发（仅 rfid_external_enabled=true 时发）
+    pub_rfid_session_ = this->create_publisher<RfidSession>("/rfid/session/start", 10);
+    // /cloud/alarm：RFID 结算类异常告警（协议 2.2.15 alarm/notify，cloud bridge 订阅
+    // /cloud/alarm 与兼容旧 /alarm；确定性 alarm_id 供云端去重）。
+    pub_alarm_ = this->create_publisher<robot_msgs::msg::AlarmEvent>("/cloud/alarm", 10);
 
     // ---- 订阅者 ----
     sub_order_ = this->create_subscription<OrderCommand>(
@@ -124,6 +159,11 @@ class OrderTaskNode : public rclcpp::Node {
     sub_device_ = this->create_subscription<DeviceCommand>(
         "/device/command", 10,
         std::bind(&OrderTaskNode::on_device, this, std::placeholders::_1));
+    // RFID 最终盘点帧（driver_rfid 真实盘存或本节点 mock 回环均发布到 /cloud/rfid）：
+    // 仅 is_final=true 进入账本权威裁决，中间帧在此直接丢弃。
+    sub_rfid_inventory_ = this->create_subscription<RfidInventory>(
+        "/cloud/rfid", 10,
+        std::bind(&OrderTaskNode::on_rfid_inventory, this, std::placeholders::_1));
 
     // ---- 服务客户端 ----
     // 独立节点 svc_node_ 仅用于同步调用 /state/get|set：回调里不能对主节点
@@ -339,7 +379,46 @@ class OrderTaskNode : public rclcpp::Node {
     // 4) 发布初始全量快照（全部 QUEUED，event_version=1）
     publish_event(cmd->task_id, "");
 
-    // 5) 并行启动所有动作（模拟执行器；结果经 on_action_result 回流）
+    // 5) 缓存 RFID 会话所需的动作上下文（授权 EPC / 同柜交易键 / 开门时长），
+    //    供 UNLOCKED 回流时聚合 /rfid/session/start；与 executor 并行启动互不影响。
+    {
+      std::lock_guard<std::mutex> lk(rfid_ctx_mu_);
+      auto & ctxs = rfid_actions_[cmd->task_id];
+      ctxs.clear();
+      ctxs.reserve(cmd->actions.size());
+      for (const auto & a : cmd->actions) {
+        RfidActionCtx ctx;
+        ctx.action_id = a.action_id;
+        ctx.cabinet_id = a.cabinet_id;
+        ctx.module_id = a.module_id;
+        ctx.transaction_id = a.params.transaction_id;
+        ctx.authorized_tags = a.params.authorized_rfid_list;
+        ctx.duration_sec = a.params.duration_sec;
+        ctxs.push_back(std::move(ctx));
+      }
+    }
+
+    // 5.5) RFID 软门控：柜类解锁动作（ACTION_UNLOCK）的终态/数量改由 RFID FINAL
+    //      权威结算；同时挂 FINAL 兜底超时，防止读写器静默导致任务永不收尾。
+    if (rfid_gate_enabled_) {
+      std::vector<std::string> gated_ids;
+      gated_ids.reserve(cmd->actions.size());
+      for (const auto & a : cmd->actions) {
+        if (a.action_type == robot_msgs::msg::OrderAction::ACTION_UNLOCK) {
+          gated_ids.push_back(a.action_id);
+        }
+      }
+      if (!gated_ids.empty()) {
+        book_.enable_rfid_gate(cmd->task_id, gated_ids);
+        arm_rfid_final_timeout(cmd->task_id, rfid_final_timeout_ms_);
+        RCLCPP_INFO(this->get_logger(),
+                    "rfid settlement gate ARMED: task=%s actions=%zu final_timeout_ms=%lld",
+                    cmd->task_id.c_str(), gated_ids.size(),
+                    static_cast<long long>(rfid_final_timeout_ms_));
+      }
+    }
+
+    // 6) 并行启动所有动作（模拟执行器；结果经 on_action_result 回流）
     for (const auto & a : cmd->actions) {
       executor_->start(cmd->task_id, a, now,
                        std::bind(&OrderTaskNode::on_action_result, this,
@@ -352,19 +431,265 @@ class OrderTaskNode : public rclcpp::Node {
   // -------------------------------------------------------------------------
   // 外设结果回流：更新账本 → 推快照 → 全部终态则回 IDLE
   // -------------------------------------------------------------------------
+  // 任务全部动作终态后的统一收尾（执行器终态 / RFID 权威终态共用）：回 IDLE 并
+  // 清理该任务的 RFID 会话上下文与同柜去重标记。RFID FINAL 在 mock/快流程下可能
+  // 先于执行器的 DOOR_CLOSED 到达并锁存终态，因此两条回流路径都必须能收尾；
+  // state_mgr 对 IDLE→IDLE 同态请求幂等放行，真实硬件约 30s 后晚到的 RFID 帧
+  // 再次调用本函数也安全（上下文 erase 同样幂等）。
+  void finalize_task_to_idle(const std::string & task_id, uint32_t event_version,
+                             const char * via) {
+    RCLCPP_INFO(this->get_logger(),
+                "task %s all actions final via %s (v%u), back to IDLE",
+                task_id.c_str(), via, event_version);
+    set_state(robot_msgs::msg::CartState::STATE_IDLE, "任务 " + task_id + " 完成");
+    std::lock_guard<std::mutex> lk(rfid_ctx_mu_);
+    rfid_actions_.erase(task_id);
+    const std::string prefix = task_id + "|";
+    for (auto it = rfid_triggered_groups_.begin(); it != rfid_triggered_groups_.end();) {
+      if (it->compare(0, prefix.size(), prefix) == 0) {
+        it = rfid_triggered_groups_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // 撤销 FINAL 兜底超时（若已触发，map 中已自行 erase，此处为 no-op）
+    auto tit = rfid_timeout_timers_.find(task_id);
+    if (tit != rfid_timeout_timers_.end()) {
+      tit->second->cancel();
+      rfid_timeout_timers_.erase(tit);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // RFID 软门控：FINAL 兜底超时定时器（每任务一次性 wall_timer）
+  // -------------------------------------------------------------------------
+  void arm_rfid_final_timeout(const std::string & task_id, int64_t delay_ms) {
+    if (delay_ms <= 0) return;
+    auto timer = this->create_wall_timer(
+        std::chrono::milliseconds(delay_ms),
+        [this, task_id]() { this->on_rfid_final_timeout(task_id); });
+    std::lock_guard<std::mutex> lk(rfid_ctx_mu_);
+    // 正常路径下每任务只 arm 一次；若重复（幂等重试接单不会走到这里，重复单提前返回），
+    // 取消旧定时器避免双触发。
+    auto old = rfid_timeout_timers_.find(task_id);
+    if (old != rfid_timeout_timers_.end()) old->second->cancel();
+    rfid_timeout_timers_[task_id] = timer;
+  }
+
+  void on_rfid_final_timeout(const std::string & task_id) {
+    // 先摘除并取消自身（wall_timer 默认重复，必须 cancel）
+    rclcpp::TimerBase::SharedPtr self;
+    {
+      std::lock_guard<std::mutex> lk(rfid_ctx_mu_);
+      auto it = rfid_timeout_timers_.find(task_id);
+      if (it != rfid_timeout_timers_.end()) {
+        self = it->second;
+        rfid_timeout_timers_.erase(it);
+      }
+    }
+    if (self) self->cancel();
+
+    auto tr = book_.apply_rfid_gate_timeout(task_id);
+    if (!tr.found) return;
+    if (tr.changed) {
+      publish_event(task_id, "");
+      for (const auto & h : tr.alarms) publish_rfid_alarm(task_id, h);
+      RCLCPP_ERROR(this->get_logger(),
+                   "rfid FINAL TIMEOUT settled to UNKNOWN: task=%s alarms=%zu",
+                   task_id.c_str(), tr.alarms.size());
+    }
+    if (tr.all_final) finalize_task_to_idle(task_id, tr.event_version, "rfid-timeout");
+  }
+
+  // -------------------------------------------------------------------------
+  // RFID 结算告警 → /cloud/alarm（确定性 alarm_id：同 task/action/code 云端去重）
+  // -------------------------------------------------------------------------
+  void publish_rfid_alarm(const std::string & task_id, const core::RfidAlarmHint & h) {
+    robot_msgs::msg::AlarmEvent a;
+    a.header.msg_id = gen_msg_id();
+    a.header.timestamp_ms = now_ms();
+    a.header.protocol_version = "1.3";
+    a.header.cart_id = cart_id_;
+    a.alarm_id = "rfid-" + h.code + "-" + task_id + "-" +
+                 (h.action_id.empty() ? std::string("task") : h.action_id);
+    a.module_id = "app_order_task";
+    a.level = h.level;
+    a.code = h.code;
+    a.status = robot_msgs::msg::AlarmEvent::STATUS_ACTIVE;
+    a.message = h.message;
+    pub_alarm_->publish(a);
+    RCLCPP_WARN(this->get_logger(),
+                "rfid alarm published: alarm_id=%s level=%u code=%s action=%s",
+                a.alarm_id.c_str(), static_cast<unsigned>(a.level), h.code.c_str(),
+                h.action_id.c_str());
+  }
+
   void on_action_result(const std::string & task_id,
                         const robot_msgs::msg::PeripheralResult & res) {
     auto ar = book_.apply_result(task_id, res);
     if (ar.changed) publish_event(task_id, "");
-    // 解锁完成：模拟 RFID 盘点（取走商品 → STATUS_TAKEN），上行 rfid/inventory
+    // 解锁完成：立即触发 RFID 盘点。
+    //  - rfid_external_enabled=false：内置 mock 结果发 /cloud/rfid（仿真/链路联调）
+    //  - true：发 /rfid/session/start 给 driver_rfid，真实盘存后由驱动发 /cloud/rfid
     if (res.status == robot_msgs::msg::PeripheralResult::STATUS_UNLOCKED) {
+      maybe_trigger_rfid(task_id, res);
+    }
+    if (ar.all_final) finalize_task_to_idle(task_id, ar.event_version, "executor");
+  }
+
+  // -------------------------------------------------------------------------
+  // RFID 最终盘点回流（/cloud/rfid）：msg_id 去重 → 账本权威裁决 → 推全量事件
+  // -------------------------------------------------------------------------
+  // 与 on_action_result 可能在 MultiThreadedExecutor 的不同线程并发：OrderBook
+  // 内部有 mutex，去重容器用 rfid_dedup_mu_ 保护。本回调只发 /task/event，绝不
+  // 再发 /cloud/rfid，避免订阅-发布回环无限循环。
+  // -------------------------------------------------------------------------
+  void on_rfid_inventory(const RfidInventory::SharedPtr msg) {
+    // 中间帧（is_final=false）差异不稳定，仅用于实时展示，不做结算
+    if (!msg->is_final) return;
+
+    // msg_id LRU 去重（上限 2048）：云端重发 / DDS 重复投递 / 本节点 mock 回环
+    // 都可能让同一 FINAL 多次到达。无 msg_id 的帧不去重，交由 core 幂等比较兜底。
+    if (!msg->header.msg_id.empty()) {
+      std::lock_guard<std::mutex> lk(rfid_dedup_mu_);
+      if (rfid_seen_set_.find(msg->header.msg_id) != rfid_seen_set_.end()) {
+        RCLCPP_INFO(this->get_logger(),
+                    "rfid FINAL duplicate ignored: msg_id=%s task=%s txn=%s",
+                    msg->header.msg_id.c_str(), msg->task_id.c_str(),
+                    msg->transaction_id.c_str());
+        return;
+      }
+      rfid_seen_set_.insert(msg->header.msg_id);
+      rfid_seen_ids_.push_back(msg->header.msg_id);
+      if (rfid_seen_ids_.size() > 2048) {
+        rfid_seen_set_.erase(rfid_seen_ids_.front());
+        rfid_seen_ids_.pop_front();
+      }
+    }
+
+    // 未知任务：账本重启/订单未受理（如帧来自其他车或过期任务），只告警不创建
+    if (!book_.find(msg->task_id)) {
+      RCLCPP_WARN(this->get_logger(),
+                  "rfid FINAL for unknown task ignored: task=%s txn=%s actions=%zu",
+                  msg->task_id.c_str(), msg->transaction_id.c_str(),
+                  msg->action_ids.size());
+      return;
+    }
+
+    auto rr = book_.apply_rfid_inventory(*msg);
+    if (rr.changed) {
+      publish_event(msg->task_id, "");
+      // 结算异常告警仅在账本本次实际变化（动作落入 UNKNOWN/FAILED）时产生；
+      // 重复 FINAL 被 core 幂等比较拦为 changed=false，不会重复发 alarm。
+      for (const auto & h : rr.alarms) publish_rfid_alarm(msg->task_id, h);
+    }
+    RCLCPP_INFO(this->get_logger(),
+                "rfid FINAL applied: task=%s txn=%s cabinet=%s verdict=%d "
+                "targets=%zu changed=%d all_final=%d event_version=%u alarms=%zu",
+                msg->task_id.c_str(), msg->transaction_id.c_str(),
+                msg->cabinet_id.c_str(),
+                static_cast<int>(msg->verification_result), rr.target_actions,
+                rr.changed ? 1 : 0, rr.all_final ? 1 : 0, rr.event_version,
+                rr.alarms.size());
+    // RFID 权威终态可能先于执行器终态锁存动作（mock/快流程），由本路径负责收尾；
+    // 真实硬件晚到帧时节点通常已 IDLE，finalize 内的同态 set 与 erase 均幂等。
+    if (rr.all_final) finalize_task_to_idle(msg->task_id, rr.event_version, "rfid-final");
+  }
+
+  // -------------------------------------------------------------------------
+  // 解锁后的 RFID 触发分流（真实驱动会话 vs 内置 mock）
+  // -------------------------------------------------------------------------
+  void maybe_trigger_rfid(const std::string & task_id,
+                          const robot_msgs::msg::PeripheralResult & res) {
+    if (!rfid_external_enabled_) {
       publish_mock_rfid(task_id, res);
+      return;
     }
-    if (ar.all_final) {
-      RCLCPP_INFO(this->get_logger(), "task %s all actions final (v%d), back to IDLE",
-                  task_id.c_str(), ar.event_version);
-      set_state(robot_msgs::msg::CartState::STATE_IDLE, "任务 " + task_id + " 完成");
+
+    // 聚合同柜（共享 transaction_id，否则共享 cabinet_id）的全部 action：
+    // 协议 §4.2 "一次开门、一次盘点，多条商品各自反馈"。
+    RfidSession msg;
+    bool duplicated = false;
+    {
+      std::lock_guard<std::mutex> lk(rfid_ctx_mu_);
+      auto task_it = rfid_actions_.find(task_id);
+      const RfidActionCtx * cur = nullptr;
+      if (task_it != rfid_actions_.end()) {
+        for (const auto & ctx : task_it->second) {
+          if (ctx.action_id == res.action_id) {
+            cur = &ctx;
+            break;
+          }
+        }
+      } else {
+        RCLCPP_WARN(this->get_logger(),
+                    "rfid session: no cached action context for task=%s action=%s "
+                    "(node restarted?), sending minimal trigger",
+                    task_id.c_str(), res.action_id.c_str());
+      }
+
+      // 当前柜号/交易键：动作上下文优先，PeripheralResult.module_id 兜底
+      std::string cabinet = cur ? cur->cabinet_id : std::string();
+      if (cabinet.empty()) cabinet = res.module_id;
+      if (cabinet.empty()) cabinet = "MERCH-01";
+      std::string transaction = cur ? cur->transaction_id : std::string();
+      if (transaction.empty()) transaction = task_id + "-tx-" + res.action_id;
+      const std::string group_key =
+          cur && !cur->transaction_id.empty() ? ("tx:" + cur->transaction_id)
+                                              : ("cab:" + cabinet);
+      const std::string dedup_key = task_id + "|" + group_key;
+      if (!rfid_triggered_groups_.insert(dedup_key).second) {
+        duplicated = true;
+      } else {
+        msg.header.msg_id = gen_msg_id();
+        msg.header.timestamp_ms = now_ms();
+        msg.header.protocol_version = "1.3";
+        msg.header.cart_id = cart_id_;
+        msg.task_id = task_id;
+        msg.action_id = res.action_id;
+        msg.transaction_id = transaction;
+        msg.cabinet_id = cabinet;
+
+        uint16_t max_duration_sec = 0;
+        if (task_it != rfid_actions_.end()) {
+          for (const auto & ctx : task_it->second) {
+            const bool same_group =
+                (!transaction.empty() && !ctx.transaction_id.empty() &&
+                 ctx.transaction_id == transaction) ||
+                (ctx.cabinet_id == cabinet) ||
+                (ctx.cabinet_id.empty() && ctx.module_id == res.module_id);
+            if (!same_group) continue;
+            msg.action_ids.push_back(ctx.action_id);
+            for (const auto & tag : ctx.authorized_tags) {
+              if (std::find(msg.authorized_tags.begin(), msg.authorized_tags.end(), tag) ==
+                  msg.authorized_tags.end()) {
+                msg.authorized_tags.push_back(tag);
+              }
+            }
+            max_duration_sec = std::max(max_duration_sec, ctx.duration_sec);
+          }
+        }
+        if (msg.action_ids.empty()) msg.action_ids.push_back(res.action_id);
+        // 开门取货窗口：订单参数 duration_sec 优先；为 0 时 driver 使用自身默认值
+        msg.duration_ms = static_cast<uint32_t>(max_duration_sec) * 1000u;
+      }
     }
+
+    if (duplicated) {
+      RCLCPP_INFO(this->get_logger(),
+                  "rfid session for task=%s action=%s suppressed: same cabinet "
+                  "group already triggered (one door-open, one inventory)",
+                  task_id.c_str(), res.action_id.c_str());
+      return;
+    }
+
+    pub_rfid_session_->publish(msg);
+    RCLCPP_INFO(this->get_logger(),
+                "rfid session START requested: task=%s action=%s cabinet=%s txn=%s "
+                "actions=%zu authorized=%zu window=%ums",
+                task_id.c_str(), res.action_id.c_str(), msg.cabinet_id.c_str(),
+                msg.transaction_id.c_str(), msg.action_ids.size(),
+                msg.authorized_tags.size(), msg.duration_ms);
   }
 
   // 模拟 RFID 盘点（协议 2.2.14 rfid/inventory）：解锁后商品被取走，
@@ -524,15 +849,47 @@ class OrderTaskNode : public rclcpp::Node {
   std::string cart_id_;
   std::atomic<uint64_t> seq_{0};
 
+  // 解锁后 RFID 盘点分流：false=内置 mock /cloud/rfid；true=发 /rfid/session/start
+  bool rfid_external_enabled_ = false;
+
+  // RFID 软门控（阶段二）：true=柜类动作以 RFID FINAL 为结算权威 + 超时兜底
+  bool rfid_gate_enabled_ = true;
+  int64_t rfid_final_timeout_ms_ = 60000;
+  // 每任务 FINAL 兜底定时器（与 rfid_actions_ 共用 rfid_ctx_mu_）
+  std::unordered_map<std::string, rclcpp::TimerBase::SharedPtr> rfid_timeout_timers_;
+
+  // 每个订单动作的 RFID 相关上下文（下单时缓存，UNLOCKED 时聚合同柜会话）
+  struct RfidActionCtx {
+    std::string action_id;
+    std::string cabinet_id;
+    std::string module_id;
+    std::string transaction_id;
+    std::vector<std::string> authorized_tags;
+    uint16_t duration_sec = 0;
+  };
+  std::mutex rfid_ctx_mu_;
+  std::unordered_map<std::string, std::vector<RfidActionCtx>> rfid_actions_;
+  // 已触发会话的同柜去重键（task_id + "|" + tx:/cab: 组键）
+  std::set<std::string> rfid_triggered_groups_;
+
+  // RFID FINAL 帧 msg_id LRU 去重（独立锁：与 rfid_ctx_mu_ 保护的会话上下文无关，
+  // 且回调与 on_action_result 可能并发）。deque 保序淘汰最旧 id，set 做 O(1) 判重。
+  std::mutex rfid_dedup_mu_;
+  std::deque<std::string> rfid_seen_ids_;
+  std::unordered_set<std::string> rfid_seen_set_;
+
   rclcpp::Publisher<CommandAck>::SharedPtr pub_ack_;
   rclcpp::Publisher<TaskEvent>::SharedPtr pub_event_;
   rclcpp::Publisher<RfidInventory>::SharedPtr pub_rfid_;
+  rclcpp::Publisher<RfidSession>::SharedPtr pub_rfid_session_;
+  rclcpp::Publisher<robot_msgs::msg::AlarmEvent>::SharedPtr pub_alarm_;
   rclcpp::Subscription<OrderCommand>::SharedPtr sub_order_;
   rclcpp::Subscription<OrderCancel>::SharedPtr sub_cancel_;
   rclcpp::Subscription<TaskQuery>::SharedPtr sub_query_;
   rclcpp::Subscription<LocalOrderStart>::SharedPtr sub_local_start_;
   rclcpp::Subscription<LocalOrderCancel>::SharedPtr sub_local_cancel_;
   rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_;
+  rclcpp::Subscription<RfidInventory>::SharedPtr sub_rfid_inventory_;
   rclcpp::Client<StateGet>::SharedPtr cli_get_;
   rclcpp::Client<StateSet>::SharedPtr cli_set_;
   rclcpp::Node::SharedPtr svc_node_;  // 独立节点，专用于同步服务调用（见构造函数注释）

@@ -39,6 +39,7 @@ docker run -d --name roto-builder --network host --privileged \
   -v /opt/roto_ws/data/ota:/opt/roto_ws/data/ota \
   -v /data/workspace/roto_mobile_sales_cart_ws/data/voice:/opt/roto_ws/data/voice \
   -v /etc/localtime:/etc/localtime:ro roto-builder-fixed \
+  -v /data/workspace/roto_mobile_sales_cart_ws/data/roto:/var/lib/roto \
   bash -c "source /opt/ros/humble/setup.bash && source install/setup.bash && ros2 launch /opt/roto_ws/launch/launch_board_sim.launch.py"
 # 默认启动 launch_board_sim（全模拟模式，不接外设，用于云端联调）。
 # 接真实硬件时改回镜像默认 CMD：去掉末尾 bash -c 覆盖段，即恢复 launch_board.launch.py。

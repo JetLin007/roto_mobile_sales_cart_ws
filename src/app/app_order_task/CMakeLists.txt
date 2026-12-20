@@ -48,6 +48,13 @@ if(BUILD_TESTING)
   )
   ament_target_dependencies(test_order_book robot_msgs)
 
+  # RFID FINAL 事后裁决矩阵（全拿/少拿/外单/多拿/矛盾/幂等/降级/终决保护）
+  ament_add_gtest(test_order_book_rfid
+    test/test_order_book_rfid.cpp
+    src/core/order_book.cpp
+  )
+  ament_target_dependencies(test_order_book_rfid robot_msgs)
+
   ament_add_gtest(test_action_executor
     test/test_action_executor.cpp
     src/core/action_executor.cpp

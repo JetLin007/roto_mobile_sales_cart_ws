@@ -235,6 +235,12 @@ bool SqliteStore::init_schema_locked() {
     ");"
     "CREATE TABLE IF NOT EXISTS tombstones ("
     "  task_id TEXT PRIMARY KEY"
+    ");"
+    "CREATE TABLE IF NOT EXISTS action_authorized_tags ("
+    "  task_id TEXT NOT NULL,"
+    "  action_id TEXT NOT NULL,"
+    "  tag TEXT NOT NULL,"
+    "  PRIMARY KEY (task_id, action_id, tag)"
     ");";
   char * err = nullptr;
   int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
@@ -281,6 +287,27 @@ bool SqliteStore::upsert_task(const TaskRecord & r) {
     if (err) { sqlite3_free(err); }
     return false;
   }
+
+  // 授权标签：同一事务内按 task 全量替换（内存 map 是该任务的完整事实源）。
+  // 无清单（空 map）时仅执行 DELETE，清掉历史遗留行。
+  std::string tags_sql =
+      "DELETE FROM action_authorized_tags WHERE task_id='" + tid + "';";
+  for (const auto & kv : r.authorized_tags_by_action) {
+    const std::string aid = sql_escape(kv.first);
+    for (const auto & tag : kv.second) {
+      if (tag.empty()) continue;
+      tags_sql += "INSERT OR IGNORE INTO action_authorized_tags"
+                  " (task_id, action_id, tag) VALUES ('" +
+                  tid + "', '" + aid + "', '" + sql_escape(tag) + "');";
+    }
+  }
+  rc = sqlite3_exec(db_, tags_sql.c_str(), nullptr, nullptr, &err);
+  if (rc != SQLITE_OK) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    if (err) { sqlite3_free(err); }
+    return false;
+  }
+
   sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
   return true;
 }
@@ -289,7 +316,10 @@ bool SqliteStore::delete_task(const std::string & task_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   if (!db_) return false;
   std::string tid = sql_escape(task_id);
-  std::string sql = "DELETE FROM tasks WHERE task_id='" + tid + "';";
+  // 先删子表授权标签，再删任务行，避免孤儿数据
+  std::string sql =
+      "DELETE FROM action_authorized_tags WHERE task_id='" + tid + "';"
+      "DELETE FROM tasks WHERE task_id='" + tid + "';";
   char * err = nullptr;
   int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &err);
   if (rc != SQLITE_OK) {
@@ -351,6 +381,21 @@ bool SqliteStore::find_task(const std::string & task_id, TaskRecord & out) {
     found = true;
   }
   sqlite3_finalize(stmt);
+  if (found) {
+    // 恢复该任务的动作授权标签分组（action_id -> 归一化标签列表）
+    sqlite3_stmt * tstmt = nullptr;
+    const std::string tsql =
+        "SELECT action_id, tag FROM action_authorized_tags"
+        " WHERE task_id='" + tid + "' ORDER BY action_id, rowid;";
+    if (sqlite3_prepare_v2(db_, tsql.c_str(), -1, &tstmt, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(tstmt) == SQLITE_ROW) {
+        const char * aid = reinterpret_cast<const char *>(sqlite3_column_text(tstmt, 0));
+        const char * tag = reinterpret_cast<const char *>(sqlite3_column_text(tstmt, 1));
+        if (aid && tag) out.authorized_tags_by_action[aid].push_back(tag);
+      }
+      sqlite3_finalize(tstmt);
+    }
+  }
   return found;
 }
 
@@ -397,6 +442,31 @@ bool SqliteStore::load_all_tasks(
       out_tasks.push_back(std::move(r));
     }
     sqlite3_finalize(stmt);
+  }
+
+  // 3) 全部动作授权标签：一次查询按 task_id 分组装回对应记录
+  if (!out_tasks.empty()) {
+    std::unordered_map<std::string, TaskRecord *> index;
+    index.reserve(out_tasks.size());
+    for (auto & r : out_tasks) index[r.task_id] = &r;
+
+    sqlite3_stmt * tstmt = nullptr;
+    if (sqlite3_prepare_v2(db_,
+        "SELECT task_id, action_id, tag FROM action_authorized_tags"
+        " ORDER BY task_id, action_id, rowid;", -1, &tstmt, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(tstmt) == SQLITE_ROW) {
+        const unsigned char * tid_c = sqlite3_column_text(tstmt, 0);
+        const unsigned char * aid_c = sqlite3_column_text(tstmt, 1);
+        const unsigned char * tag_c = sqlite3_column_text(tstmt, 2);
+        if (!tid_c || !aid_c || !tag_c) continue;
+        auto it = index.find(reinterpret_cast<const char *>(tid_c));
+        if (it != index.end()) {
+          it->second->authorized_tags_by_action[reinterpret_cast<const char *>(aid_c)]
+              .push_back(reinterpret_cast<const char *>(tag_c));
+        }
+      }
+      sqlite3_finalize(tstmt);
+    }
   }
   return true;
 }

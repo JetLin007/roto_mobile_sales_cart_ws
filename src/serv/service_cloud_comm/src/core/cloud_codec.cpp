@@ -833,7 +833,21 @@ json encode_rfid_inventory(const robot_msgs::msg::RfidInventory & r) {
   }
   j["diff_tags"] = std::move(diffs);
   j["verification_result"] = rfid_verify_to_str(r.verification_result);
-  j["action_ids"] = r.action_ids;
+  // 协议 JSON Schema 要求 action_ids minItems=1 且每项 minLength=1；
+  // 语义上 action_ids 列出同柜全部关联动作，action_id 是组内主动作（应包含其中）。
+  // 这里统一：过滤空串、去重，并保证主动作在集合内；上游（旧 mock/异常聚合）
+  // 给空数组时用 action_id 兜底，保证云端报文始终通过 Schema 校验。
+  json action_ids = json::array();
+  auto append_aid = [&action_ids](const std::string & aid) {
+    if (aid.empty()) return;
+    for (const auto & existing : action_ids) {
+      if (existing.get<std::string>() == aid) return;
+    }
+    action_ids.push_back(aid);
+  };
+  for (const auto & aid : r.action_ids) append_aid(aid);
+  append_aid(r.action_id);
+  j["action_ids"] = std::move(action_ids);
   j["is_final"] = r.is_final;
   return j;
 }

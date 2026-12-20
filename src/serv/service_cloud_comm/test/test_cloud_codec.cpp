@@ -285,6 +285,26 @@ TEST(CloudCodecEncode, RfidInventoryFull) {
   EXPECT_TRUE(j["is_final"]);
 }
 
+TEST(CloudCodecEncode, RfidInventoryActionIdsFallback) {
+  // 协议 Schema：action_ids minItems=1、items minLength=1。
+  // 上游给空数组时必须用主动作 action_id 兜底；空串项需被过滤。
+  robot_msgs::msg::RfidInventory r;
+  r.header.msg_id = "rf2";
+  r.action_id = "A9";
+  r.action_ids = {"", "A9-1", ""};
+  json j = encode_rfid_inventory(r);
+  ASSERT_TRUE(j["action_ids"].is_array());
+  ASSERT_EQ(j["action_ids"].size(), 2u);
+  EXPECT_EQ(j["action_ids"][0], "A9-1");
+  EXPECT_EQ(j["action_ids"][1], "A9");
+
+  robot_msgs::msg::RfidInventory empty_only;
+  empty_only.action_id = "A10";
+  json j2 = encode_rfid_inventory(empty_only);
+  ASSERT_EQ(j2["action_ids"].size(), 1u);
+  EXPECT_EQ(j2["action_ids"][0], "A10");
+}
+
 TEST(CloudCodecEncode, AlarmEvent) {
   robot_msgs::msg::AlarmEvent a;
   a.header.msg_id = "al1"; a.header.timestamp_ms = 500;

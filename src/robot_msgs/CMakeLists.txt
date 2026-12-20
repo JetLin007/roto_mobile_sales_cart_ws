@@ -49,6 +49,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RemoteSession.msg"
   "msg/RfidDiff.msg"
   "msg/RfidInventory.msg"
+  "msg/RfidSession.msg"
   "msg/SkuStock.msg"
   "msg/TaskAction.msg"
   "msg/TaskEvent.msg"
