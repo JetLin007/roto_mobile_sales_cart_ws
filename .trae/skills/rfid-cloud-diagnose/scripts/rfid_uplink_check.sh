@@ -100,17 +100,26 @@ cmd_status() {
       ok "$d 存在"
     else
       case "$d" in
-        /dev/ttyUSB10) warn "$d 不存在：RFID 读写器串口缺失，检查 USB/CH340 与容器 -v /dev" ;;
+        /dev/ttyUSB10) warn "$d 不存在：RFID 读写器串口缺失（transport=auto 时应自动走 TCP）" ;;
         *) warn "$d 不存在：底盘/遥控 RS485 的 udev 别名缺失（会导致整车 FAULT，但不挡手动 RFID 探针）" ;;
       esac
     fi
   done
 
+  # RFID 网口通道（厂家 OpenNetPort，手册 §3.1.5，默认 192.168.2.190:6000）
+  local rfid_tcp_host="${RFID_TCP_HOST:-192.168.2.190}"
+  local rfid_tcp_port="${RFID_TCP_PORT:-6000}"
+  if timeout 2 bash -c "echo > /dev/tcp/${rfid_tcp_host}/${rfid_tcp_port}" 2>/dev/null; then
+    ok "RFID TCP ${rfid_tcp_host}:${rfid_tcp_port} 可连（OpenNetPort 通道可用）"
+  else
+    warn "RFID TCP ${rfid_tcp_host}:${rfid_tcp_port} 不可连（auto 会回退串口；用网口时检查网线/读写器 IP/本机同网段）"
+  fi
+
   info "== 最近 15 分钟 RFID / 云桥 / SQLite 日志 =="
   docker logs "$CONTAINER" --since 15m 2>&1 \
     | grep -vE "crashpad|prctl" \
-    | grep -E "RFID reader opened|driver_rfid started|Connected to cloud MQTT|账本|SQLite|session (START|FINAL)" \
-    | tail -12 | sed 's/^/  /' || true
+    | grep -E "RFID reader opened|driver_rfid started|OpenNetPort|OpenComPort|auto open failed|Connected to cloud MQTT|账本|SQLite|session (START|FINAL)" \
+    | tail -14 | sed 's/^/  /' || true
 
   info "== 整车状态（FAULT(6) 会挡真实订单，不挡手动探针）=="
   timeout 12 docker exec "$CONTAINER" bash -c \

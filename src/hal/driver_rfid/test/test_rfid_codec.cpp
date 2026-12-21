@@ -192,3 +192,44 @@ TEST(RfidCodec, VerificationNamesAreStable) {
                "PARTIAL_MATCH");
   EXPECT_STREQ(core::verification_name(core::Verification::Mismatch), "MISMATCH");
 }
+
+TEST(RfidTransport, ParsesCanonicalAndAliasValues) {
+  core::RfidTransport out = core::RfidTransport::Serial;
+
+  EXPECT_TRUE(core::transport_from_string("auto", &out));
+  EXPECT_EQ(out, core::RfidTransport::Auto);
+  EXPECT_TRUE(core::transport_from_string(" AUTO ", &out));
+  EXPECT_EQ(out, core::RfidTransport::Auto);
+
+  EXPECT_TRUE(core::transport_from_string("serial", &out));
+  EXPECT_EQ(out, core::RfidTransport::Serial);
+  EXPECT_TRUE(core::transport_from_string("UART", &out));
+  EXPECT_EQ(out, core::RfidTransport::Serial);
+
+  EXPECT_TRUE(core::transport_from_string("tcp", &out));
+  EXPECT_EQ(out, core::RfidTransport::Tcp);
+  EXPECT_TRUE(core::transport_from_string("Network", &out));
+  EXPECT_EQ(out, core::RfidTransport::Tcp);
+  EXPECT_TRUE(core::transport_from_string("eth", &out));
+  EXPECT_EQ(out, core::RfidTransport::Tcp);
+}
+
+TEST(RfidTransport, RejectsUnknownAndNullOutput) {
+  core::RfidTransport out = core::RfidTransport::Auto;
+  EXPECT_FALSE(core::transport_from_string("bluetooth", &out));
+  EXPECT_FALSE(core::transport_from_string("", &out));
+  // 解析失败不得改写调用方传入的当前值
+  EXPECT_EQ(out, core::RfidTransport::Auto);
+  EXPECT_FALSE(core::transport_from_string("tcp", nullptr));
+}
+
+TEST(RfidTransport, NamesRoundTrip) {
+  EXPECT_STREQ(core::transport_name(core::RfidTransport::Auto), "auto");
+  EXPECT_STREQ(core::transport_name(core::RfidTransport::Serial), "serial");
+  EXPECT_STREQ(core::transport_name(core::RfidTransport::Tcp), "tcp");
+
+  core::RfidTransport parsed = core::RfidTransport::Serial;
+  ASSERT_TRUE(core::transport_from_string(
+      core::transport_name(core::RfidTransport::Tcp), &parsed));
+  EXPECT_EQ(parsed, core::RfidTransport::Tcp);
+}

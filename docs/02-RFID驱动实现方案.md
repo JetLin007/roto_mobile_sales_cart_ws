@@ -75,10 +75,29 @@ RFID 功能跨 HAL / App / Service 三层，驱动包不依赖任何 `service_*`
 > 若后续现场某台车确为 57600，用环境变量 `RFID_BAUDRATE=57600` 或 ROS 参数 `baudrate:=57600` 覆盖即可，无需改代码。
 > 现场换车/换转换器后串口名仍可能漂移，保留 launch 参数 `rfid_serial_port` 与 udev 别名机制。
 
-### 3.2 厂家 SDK 关键接口（Linux ARM64 V1.5 手册）
+### 3.2 网络通道（TCP，auto 默认优先）
+
+同一 ARM64 `libUHFReader.so` 内置网口通道（无需另链 x86 版 `libReaderTty.so`，后者仅 x86-64 无法在车端使用）。厂家 V1.5 手册 §3.1.5：
+
+```c
+int OpenNetPort(int Port, char* IPaddr, unsigned char* ComAdr, int* Frmhandle);
+int CloseNetPort(int FrmHandle);
+// 手册示例：port=6000, ip="192.168.1.190", ComAdr=255(广播)
+```
+
+- 代码/launch 默认 **`192.168.2.190:6000`、ComAdr=`0xFF`**。
+- **2026-12-21 真机网络事实（与早期规划的 eth1 不同）**：读写器网线实际接在 RK **`eth0`（RTL8211F，协商 100M/Full）**，不是 eth1；`eth1`（r8168，1000M）是现场网上行（`192.168.2.2/24`，网关 `192.168.2.1`，默认路由）。读写器 MAC `00:22:70:01:41:c4`，IP 已改为 `192.168.2.190`。由于 eth1 所在现场网也使用 `192.168.2.0/24`，不能在 eth0 再绑同段 /24（双网卡同子网路由冲突），已在 NetworkManager 配置（连接名"有线连接 1"，UUID `c3991ae9-6295-3b42-850e-b0d162bcafe7`）：`ipv4.method=manual`、地址 `192.168.2.200/32`、主机路由 `192.168.2.190/32 dev eth0`、`never-default=yes`、`autoconnect=yes`。验收：`ping -I 192.168.2.200 192.168.2.190` 通、`/dev/tcp/192.168.2.190/6000` 可连；容器为 host 网络直接继承该路由。回滚：`nmcli con mod <uuid> ipv4.method auto ipv4.addresses "" ipv4.routes "" connection.interface-name "" && nmcli con up <uuid>`。
+- `transport=auto`（默认）：打开时 **TCP 优先**；`OpenNetPort` 失败后同一次 `open()` 内立即回退串口 `OpenComPort`。两条都失败时日志同时给出 `tcp=[...] serial=[...]` 原因，worker 仍按 5s 退避重试。
+- `transport=tcp` / `serial`：只走指定通道，失败即返回（不自动回退），便于定向排障。
+- TCP 打开成功后 `Inventory_G2` 等业务调用与串口完全一致（只认 `FrmHandle`）；`close()` 按实际通道分别调 `CloseNetPort` / `CloseSpecComPort`。
+- **TCP 预探默认关闭（2026-12-21 真机结论）**：`tcp_connect_timeout_ms` 默认 `0`（直接调 `OpenNetPort`）。此前默认 1500ms 预探会在正式打开前先建立并立即 FIN 一个 TCP 连接，该读写器的单连接 TCP-串口桥在会话快速切换时无应答，导致随后的 `OpenNetPort` 连续稳定返回 `0x30`；关闭预探后首次 `OpenNetPort` 即 `ret=0 handle=1`，完整会话 19 标签、9 条 MIDDLE + 唯一 FINAL、`verification_result=MATCH`。厂家库自身在设备不可达时约 1s 返回 `0x30`，不会长阻塞 worker。预探代码保留，特殊网络可用参数 `tcp_connect_timeout_ms:=1500` 重新启用。
+- **真机验收命令（2026-12-21 通过）**：隔离 DOMAIN 47 + FastRTPS 启动 `/ws` 新节点（不影响生产 domain 0）：`ROS_DOMAIN_ID=47 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ros2 run driver_rfid driver_rfid_node --ros-args -p transport:=tcp`，日志出现 `RFID reader opened: tcp://192.168.2.190:6000`；再发 `/rfid/session/start` 探针，节点日志出现 `RFID session FINAL ... baseline=19 current=19 diff=0`。
+
+### 3.3 厂家 SDK 关键接口（Linux ARM64 V1.5 手册）
 
 - `int OpenComPort(char* port, unsigned char* address, unsigned char baud, int* FrmHandle)`
   地址不明可用 `0xFF` 广播，成功后 `address` 回填真实地址（实测回填 `0x00`）。
+- `int OpenNetPort(int port, char* ip, unsigned char* address, int* FrmHandle)` / `CloseNetPort(handle)`：网口通道，见 §3.2。
 - 波特率编码：`0=9600, 1=19200, 2=38400, 5=57600, 6=115200, 7=921600`。
 - `int Inventory_G2(...)`：**Linux 头文件严格 21 参**（勿与 Windows DLL / Python 后端调用方式混用）。
 - `int SetCheckAnt(unsigned char* address, unsigned char CheckAnt, int FrmHandle)`（手册 §3.7.18）：
@@ -222,9 +241,14 @@ RFID 单轮盘存在密集标签场景存在漏读，实测同一静止场景单
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `transport` | `auto` | 物理通道：`auto`（TCP 优先、失败回退串口）/ `tcp` / `serial`（兼容 `uart`/`network`/`eth` 别名） |
+| `tcp_host` | `192.168.2.190` | TCP 通道读写器 IP（设备改 IP 前为规划值） |
+| `tcp_port` | `6000` | TCP 通道端口（手册 §3.1.5 示例值） |
+| `tcp_reader_address` | `255` | TCP 读写器地址，0xFF 广播，成功后回填 |
+| `tcp_connect_timeout_ms` | `0` | OpenNetPort 前非阻塞 connect 探活超时；**默认 0 关闭**（真机实测预探短连接会诱发随后 OpenNetPort 稳定 0x30，见 §3.2）；特殊网络可设 `1500` 启用 |
 | `serial_port` | `/dev/ttyUSB10` | 串口设备（launch 暴露为 `rfid_serial_port`） |
 | `baudrate` | `115200` | 波特率（支持 9600/19200/38400/57600/115200/921600） |
-| `reader_address` | `0` | 读写器地址（未知可置 0xFF 广播，当前固定 0x00） |
+| `reader_address` | `0` | 串口读写器地址（未知可置 0xFF 广播，当前固定 0x00） |
 | `antenna` | `0x80` | 固定天线 1（0x80–0x8B 对应天线 1–12） |
 | `antenna_check` | `false` | 是否开启盘存天线检测（单天线场景必须 false） |
 | `q_value` | `4` | Gen2 Q 参数 |
@@ -292,6 +316,7 @@ RFID 单轮盘存在密集标签场景存在漏读，实测同一静止场景单
 文件：`launch/launch_board.launch.py`（真机板端）。
 
 - 顶部读取环境变量：
+  - `RFID_TRANSPORT`（默认 `auto`）、`RFID_TCP_HOST`（默认 `192.168.2.190`）、`RFID_TCP_PORT`（默认 `6000`）；
   - `RFID_BAUDRATE = int(os.environ.get('RFID_BAUDRATE', '115200'))`（默认实测值，注释记录 57600 返回 0x30 的实测结论）；
   - `RFID_DRY_RUN = _env_bool('RFID_DRY_RUN', False)`；
 - 新增启动参数：
@@ -303,6 +328,9 @@ RFID 单轮盘存在密集标签场景存在漏读，实测同一静止场景单
 Node(package='driver_rfid', executable='driver_rfid_node', name='driver_rfid',
      condition=IfCondition(LaunchConfiguration('rfid_enabled')),
      parameters=[{
+         'transport': RFID_TRANSPORT,
+         'tcp_host': RFID_TCP_HOST,
+         'tcp_port': RFID_TCP_PORT,
          'serial_port': LaunchConfiguration('rfid_serial_port'),
          'baudrate': RFID_BAUDRATE,
          'cart_id': CART_ID,
@@ -320,6 +348,11 @@ Node(package='driver_rfid', executable='driver_rfid_node', name='driver_rfid',
 ros2 launch <pkg> launch_board.launch.py rfid_enabled:=false
 # 现场读写器若确为 57600
 RFID_BAUDRATE=57600 ros2 launch <pkg> launch_board.launch.py
+# 强制走网口（不回退串口），或改读写器 IP/端口
+RFID_TRANSPORT=tcp RFID_TCP_HOST=192.168.2.190 RFID_TCP_PORT=6000 \
+  ros2 launch <pkg> launch_board.launch.py
+# 强制串口（关闭 TCP 优先策略）
+RFID_TRANSPORT=serial ros2 launch <pkg> launch_board.launch.py
 # 无硬件演练（节点返回固定模拟标签）
 RFID_DRY_RUN=true ros2 launch <pkg> launch_board.launch.py
 ```
@@ -532,3 +565,4 @@ CREATE TABLE IF NOT EXISTS action_authorized_tags (
 - **语义变更需云端/APK 配合**：门控默认开启后，无有效 FINAL 时柜类动作在 60s 后转为 `UNKNOWN(9)` + `RFID_UNSTABLE`（而非乐观 `PICKED_UP` 成功）；云端/APK 需具备 UNKNOWN/告警的人工核验与售后分支，告警码字典需登记 §14.3 的五个 code（其中三个设备码不在 ErrorCode.msg）。
 - **门控不是安全联锁**：本次是事后结算软门控，不控制真实门锁/电磁锁的开门时刻；"先核验授权再开门"的硬门控（如需）属于后续硬件/协议改造。
 - 2026-12-20 15:05 已由用户手动重建并部署到运行中容器（镜像 `a5133c9d4629`，但该容器无 `/var/lib/roto` 挂载，SQLite 仍为内存降级态）；`latest` 已随此次重建指向 phase2 镜像；新增独立部署脚本 `scripts/docker_setup_phase2.sh`（phase2 tag + 真机 launch + SQLite 挂载 + 回滚锚点，`bash -n` 通过），原 `scripts/docker_setup.sh` 按用户要求原样保留（仍是 sim 启动脚本；其中用户自行加入的 `data/roto` 行位于镜像名之后，docker 不会将其识别为 `-v` 选项，直接执行该脚本时挂载不生效）；助手未执行任何部署脚本，未执行 git commit/push。
+- **2026-12-21 TCP 通道真机验证（隔离环境，生产镜像未重建）**：读写器 IP 已改为 `192.168.2.190`，物理接入 RK eth0（非规划的 eth1）；已用 NetworkManager 固化 eth0 `192.168.2.200/32` + `/32` 主机路由（见 §3.2）。厂家 `OpenNetPort` 返回 0，`/ws` 新构建节点在 `ROS_DOMAIN_ID=47` + FastRTPS 下以 `transport=tcp`/默认 auto 均首次打开 `tcp://192.168.2.190:6000`，真机会话基线 19 标签、9 条 MIDDLE 后唯一 FINAL `verification_result=MATCH baseline=19 current=19 diff=0`。期间发现并修复：TCP 预探（默认 1500ms）的短连接快速 FIN 会诱发读写器单连接桥随后对 `OpenNetPort` 稳定回 `0x30`，已将 `tcp_connect_timeout_ms` 默认改为 `0`（重编译 + 19/19 单测通过）。**待办：用户确认后跑 `bash scripts/docker_setup_phase2.sh` 全量重建镜像/容器，再用 skill `all` 完成 TCP 路径的云端 MQTT + retained 复验；当前运行中生产容器仍是 ab6d455 旧镜像，只支持串口。**

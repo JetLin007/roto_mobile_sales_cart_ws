@@ -28,6 +28,15 @@ DEFAULT_CART_ID = 'cart-0000001'
 # 若现场某台车确为 57600，设环境变量 RFID_BAUDRATE=57600 即可覆盖，无需改代码。
 RFID_BAUDRATE = int(os.environ.get('RFID_BAUDRATE', '115200'))
 
+# RFID 物理通道：auto（默认，TCP 网口优先、不可达时回退 USB 串口）/ tcp / serial。
+# 网口参数取自厂家 V1.5 手册 §3.1.5（端口 6000、ComAdr=255），设备 IP 已固化为
+# 192.168.2.190。2026-12-21 真机：读写器接 RK eth0 独立直连网段，eth0 由
+# NetworkManager 配 192.168.2.200/32 + 192.168.2.190/32 主机路由（never-default）；
+# eth1 仍是现场网 192.168.2.2/24，切勿把读写器与 eth1 混为同一二层段。
+RFID_TRANSPORT = os.environ.get('RFID_TRANSPORT', 'auto').strip().lower()
+RFID_TCP_HOST = os.environ.get('RFID_TCP_HOST', '192.168.2.190').strip()
+RFID_TCP_PORT = int(os.environ.get('RFID_TCP_PORT', '6000'))
+
 # 云端设备身份：缺省仍是旧模拟器的 cart-0000001；/etc/roto/mqtt-auth.env 配置
 # CLOUD_MQTT_DEVICE_ID=MC-TEST-001 后，整车 cart_id（payload 头部）统一切换。
 CART_ID = os.environ.get('CLOUD_MQTT_DEVICE_ID', DEFAULT_CART_ID)
@@ -144,7 +153,7 @@ def generate_launch_description():
                                           '形成双发布者冲突。仅在单独跑 driver_remote 做协议联调（不启动 state_mgr）'
                                           '时才用 /cmd_vel 直通。'),
         DeclareLaunchArgument('rfid_enabled', default_value='true',
-                              description='是否启动 UHF RFID 读写器驱动 driver_rfid（/dev/ttyUSB10, 默认 115200 RS232，可用 RFID_BAUDRATE 覆盖）'),
+                              description='是否启动 UHF RFID 读写器驱动 driver_rfid（默认 auto：TCP 192.168.2.190:6000 优先，回退 /dev/ttyUSB10 115200 RS232；可用 RFID_TRANSPORT/RFID_TCP_*/RFID_BAUDRATE 覆盖）'),
         DeclareLaunchArgument('rfid_serial_port', default_value='/dev/ttyUSB10',
                               description='UHF RFID 读写器 RS232 串口（RK3588 当前枚举为 ttyUSB10）'),
         # ---- HAL 层（真实硬件，hw 版本）----
@@ -168,13 +177,18 @@ def generate_launch_description():
         # 语音播报：RS485 BY-E001；dry_run=false，串口打开失败会抛错告警
         Node(package='driver_audio', executable='driver_audio_node', name='driver_audio',
              parameters=[{'dry_run': False}]),
-        # UHF RFID：厂家 ARM64 SDK（libUHFReader.so）+ RS232 /dev/ttyUSB10 57600。
+        # UHF RFID：厂家 ARM64 SDK（libUHFReader.so），双通道——
+        #   TCP 网口 OpenNetPort（默认 192.168.2.190:6000）/ RS232 OpenComPort（/dev/ttyUSB10 115200）；
+        #   transport=auto 时 TCP 优先、失败回退串口（可用 RFID_TRANSPORT/RFID_TCP_HOST/PORT 覆盖）。
         # 解锁后由 app_order_task 发 /rfid/session/start，本节点立即盘存：
         # 空闲轮询维护开门前 baseline → 窗口中间帧 → 多轮确认最终帧 → /cloud/rfid。
-        # 串口打开失败节点不退出，后台退避重连（支持 USB 热插/读写器晚上电）。
+        # 通道打开失败节点不退出，后台退避重连（支持网线/USB 热插、读写器晚上电）。
         Node(package='driver_rfid', executable='driver_rfid_node', name='driver_rfid',
              condition=IfCondition(LaunchConfiguration('rfid_enabled')),
              parameters=[{
+                 'transport': RFID_TRANSPORT,
+                 'tcp_host': RFID_TCP_HOST,
+                 'tcp_port': RFID_TCP_PORT,
                  'serial_port': LaunchConfiguration('rfid_serial_port'),
                  'baudrate': RFID_BAUDRATE,
                  'cart_id': CART_ID,

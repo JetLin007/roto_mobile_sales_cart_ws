@@ -3,6 +3,15 @@
 // =============================================================================
 #include "driver_rfid/core/uhf_sdk_reader.hpp"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -53,9 +62,45 @@ UhfSdkReader::~UhfSdkReader() {
   close();
 }
 
+std::string UhfSdkReader::active_target() const {
+  std::ostringstream os;
+  if (active_transport_ == RfidTransport::Tcp) {
+    os << "tcp://" << cfg_.tcp_host << ":" << cfg_.tcp_port;
+  } else {
+    os << "serial:" << cfg_.device << "@" << cfg_.baudrate;
+  }
+  return os.str();
+}
+
 bool UhfSdkReader::open(std::string * error) {
   if (handle_ >= 0) return true;
 
+  switch (cfg_.transport) {
+    case RfidTransport::Serial:
+      return open_serial(error);
+    case RfidTransport::Tcp:
+      return open_tcp(error);
+    case RfidTransport::Auto: {
+      // 现场策略：网口通道优先（布线/稳定性更好）；TCP 不可达或厂家库打开失败时，
+      // 同一次 open() 内立即回退 USB 串口，保证 worker 的 5s 重试周期内可自愈。
+      std::string tcp_error;
+      if (open_tcp(&tcp_error)) return true;
+
+      std::string serial_error;
+      if (open_serial(&serial_error)) return true;
+
+      if (error) {
+        *error = "auto open failed; tcp=[" + tcp_error + "] serial=[" +
+                 serial_error + "]";
+      }
+      return false;
+    }
+  }
+  if (error) *error = "unknown transport";
+  return false;
+}
+
+bool UhfSdkReader::open_serial(std::string * error) {
   const int baud_code = baud_to_code(cfg_.baudrate);
   if (baud_code < 0) {
     if (error) *error = "unsupported baudrate: " + std::to_string(cfg_.baudrate);
@@ -84,20 +129,151 @@ bool UhfSdkReader::open(std::string * error) {
   }
 
   handle_ = frame_handle;
+  active_transport_ = RfidTransport::Serial;
+  apply_post_open_setup();
+  return true;
+}
 
+bool UhfSdkReader::tcp_precheck(std::string * error) const {
+  if (cfg_.tcp_port <= 0 || cfg_.tcp_port > 65535) {
+    if (error) *error = "invalid tcp_port: " + std::to_string(cfg_.tcp_port);
+    return false;
+  }
+
+  struct addrinfo hints;
+  std::memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  const std::string port_text = std::to_string(cfg_.tcp_port);
+  struct addrinfo * results = nullptr;
+  const int gai_ret = getaddrinfo(cfg_.tcp_host.c_str(), port_text.c_str(),
+                                  &hints, &results);
+  if (gai_ret != 0) {
+    if (error) {
+      *error = "resolve " + cfg_.tcp_host + ":" + port_text +
+               " failed: " + gai_strerror(gai_ret);
+    }
+    return false;
+  }
+
+  bool reachable = false;
+  std::string last_error;
+  for (struct addrinfo * ai = results; ai != nullptr && !reachable;
+       ai = ai->ai_next) {
+    int fd = ::socket(ai->ai_family,
+                      SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                      ai->ai_protocol);
+    if (fd < 0) {
+      last_error = std::string("socket: ") + std::strerror(errno);
+      continue;
+    }
+
+    const int cr = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+    if (cr == 0) {
+      reachable = true;
+      // 主动发 FIN，避免探活连接在读写器侧残留会话，影响随后 OpenNetPort 的正式连接
+      ::shutdown(fd, SHUT_RDWR);
+      ::close(fd);
+      break;
+    }
+
+    if (errno == EINPROGRESS) {
+      struct pollfd pfd;
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      pfd.revents = 0;
+      const int pr = ::poll(&pfd, 1, cfg_.tcp_connect_timeout_ms);
+      if (pr > 0 && (pfd.revents & POLLOUT)) {
+        int socket_error = 0;
+        socklen_t opt_len = sizeof(socket_error);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &opt_len) == 0 &&
+            socket_error == 0) {
+          reachable = true;
+        } else {
+          last_error = std::string("connect: ") + std::strerror(socket_error);
+        }
+      } else if (pr == 0) {
+        last_error = "connect timeout after " +
+                     std::to_string(cfg_.tcp_connect_timeout_ms) + "ms";
+      } else {
+        last_error = std::string("poll: ") + std::strerror(errno);
+      }
+    } else {
+      last_error = std::string("connect: ") + std::strerror(errno);
+    }
+    ::close(fd);
+  }
+
+  freeaddrinfo(results);
+  if (!reachable && error) *error = last_error;
+  return reachable;
+}
+
+bool UhfSdkReader::open_tcp(std::string * error) {
+  if (cfg_.tcp_host.empty()) {
+    if (error) *error = "tcp_host is empty";
+    return false;
+  }
+
+  // 快速失败：先自行探活，避免设备离线时阻塞在厂家库的连接实现里。
+  if (cfg_.tcp_connect_timeout_ms > 0) {
+    std::string precheck_error;
+    if (!tcp_precheck(&precheck_error)) {
+      last_ret_ = -1;
+      if (error) {
+        *error = "tcp precheck " + cfg_.tcp_host + ":" +
+                 std::to_string(cfg_.tcp_port) + " failed: " + precheck_error;
+      }
+      return false;
+    }
+  }
+
+  // 厂家签名为 char*（非 const），准备可写、以 '\0' 结尾的缓冲。
+  std::vector<char> host(cfg_.tcp_host.begin(), cfg_.tcp_host.end());
+  host.push_back('\0');
+
+  address_ = cfg_.tcp_address;
+  int frame_handle = -1;
+  // 手册 §3.1.5：int OpenNetPort(int Port, char* IPaddr,
+  //                             unsigned char* ComAdr, int* Frmhandle)
+  const int ret = OpenNetPort(cfg_.tcp_port, host.data(), &address_,
+                              &frame_handle);
+  last_ret_ = ret;
+
+  if (ret != 0 || frame_handle < 0) {
+    handle_ = -1;
+    if (error) {
+      *error = "OpenNetPort(" + cfg_.tcp_host + "," +
+               std::to_string(cfg_.tcp_port) + ") failed ret=" +
+               hex_code(ret) + " (" + sdk_error_text(ret) + ")";
+    }
+    return false;
+  }
+
+  handle_ = frame_handle;
+  active_transport_ = RfidTransport::Tcp;
+  apply_post_open_setup();
+  return true;
+}
+
+void UhfSdkReader::apply_post_open_setup() {
   // 手册 §3.7.18：单天线场景默认关闭盘存天线检测，避免 0xF8 误报中止整轮盘点。
-  // 该命令失败不影响串口与基础盘点能力，仅记录、不使 open 失败。
+  // 该命令失败不影响连接与基础盘点能力，仅记录、不使 open 失败。
   std::string ant_err;
   if (!set_antenna_check(cfg_.antenna_check, &ant_err)) {
-    // 不向上返回致命错误；保留诊断线索（inventory 仍可尝试）。
     last_ant_check_error_ = ant_err;
   }
-  return true;
 }
 
 void UhfSdkReader::close() {
   if (handle_ >= 0) {
-    CloseSpecComPort(handle_);
+    // 网络句柄与串口句柄必须走各自的关闭 API（厂家手册 §3.1.3/§3.1.6）。
+    if (active_transport_ == RfidTransport::Tcp) {
+      CloseNetPort(handle_);
+    } else {
+      CloseSpecComPort(handle_);
+    }
     handle_ = -1;
   }
 }

@@ -206,4 +206,46 @@ int baud_to_code(int baud) {
   }
 }
 
+bool transport_from_string(const std::string & raw, RfidTransport * out) {
+  if (out == nullptr) return false;
+  // 去首尾空白并转小写（ASCII，避免 locale 依赖）
+  size_t begin = 0;
+  while (begin < raw.size() &&
+         std::isspace(static_cast<unsigned char>(raw[begin]))) {
+    ++begin;
+  }
+  size_t end = raw.size();
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+    --end;
+  }
+  std::string value;
+  value.reserve(end - begin);
+  for (size_t i = begin; i < end; ++i) {
+    value.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(raw[i]))));
+  }
+
+  if (value == "auto") {
+    *out = RfidTransport::Auto;
+  } else if (value == "serial" || value == "uart" || value == "com") {
+    *out = RfidTransport::Serial;
+  } else if (value == "tcp" || value == "network" || value == "net" ||
+             value == "eth" || value == "ethernet") {
+    *out = RfidTransport::Tcp;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+const char * transport_name(RfidTransport transport) {
+  switch (transport) {
+    case RfidTransport::Auto: return "auto";
+    case RfidTransport::Serial: return "serial";
+    case RfidTransport::Tcp: return "tcp";
+  }
+  return "unknown";
+}
+
 }  // namespace driver_rfid::core

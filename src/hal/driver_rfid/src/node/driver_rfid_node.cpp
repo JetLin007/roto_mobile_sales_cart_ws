@@ -83,7 +83,25 @@ std::vector<std::string> dry_run_tags() {
 class DriverRfidNode : public rclcpp::Node {
  public:
   DriverRfidNode() : Node("driver_rfid") {
-    // ---- 串口 / SDK 参数 ----
+    // ---- 传输通道 / SDK 参数 ----
+    // transport: auto（默认，TCP 优先、失败回退串口）/ tcp / serial
+    transport_ = this->declare_parameter<std::string>("transport", "auto");
+    if (!core::transport_from_string(transport_, &transport_enum_)) {
+      RCLCPP_WARN(this->get_logger(),
+                  "invalid transport='%s' (want auto|tcp|serial), fallback to auto",
+                  transport_.c_str());
+      transport_ = "auto";
+      transport_enum_ = core::RfidTransport::Auto;
+    }
+    tcp_host_ = this->declare_parameter<std::string>("tcp_host", "192.168.2.190");
+    tcp_port_ = this->declare_parameter<int>("tcp_port", 6000);
+    tcp_reader_address_ =
+        static_cast<uint8_t>(this->declare_parameter<int>("tcp_reader_address", 255));
+    // 默认 0=关闭预探：真机实测预探短连接会诱发随后 OpenNetPort 稳定 0x30，
+    // 厂家库不可达时自身约 1s 返回；需要快速失败的现场可显式设为 1500。
+    tcp_connect_timeout_ms_ =
+        this->declare_parameter<int>("tcp_connect_timeout_ms", 0);
+
     // 注意：现场实测该读写器为 115200（57600 下 OpenComPort=0x30），默认按实测值。
     device_ = this->declare_parameter<std::string>("serial_port", "/dev/ttyUSB10");
     baudrate_ = this->declare_parameter<int>("baudrate", 115200);
@@ -135,9 +153,14 @@ class DriverRfidNode : public rclcpp::Node {
                   "fixed simulated tags will be published");
     } else {
       core::UhfSdkReader::Config cfg;
+      cfg.transport = transport_enum_;
       cfg.device = device_;
       cfg.baudrate = baudrate_;
       cfg.reader_address = reader_address_;
+      cfg.tcp_host = tcp_host_;
+      cfg.tcp_port = tcp_port_;
+      cfg.tcp_address = tcp_reader_address_;
+      cfg.tcp_connect_timeout_ms = tcp_connect_timeout_ms_;
       cfg.antenna = antenna_;
       cfg.q_value = q_value_;
       cfg.session = session_gen2_;
@@ -157,8 +180,10 @@ class DriverRfidNode : public rclcpp::Node {
 
     worker_ = std::thread([this] { worker_loop(); });
     RCLCPP_INFO(this->get_logger(),
-                "driver_rfid started: port=%s baud=%d ant=0x%02X scantime=%d00ms "
+                "driver_rfid started: transport=%s tcp=%s:%d serial=%s@%d "
+                "ant=0x%02X scantime=%d00ms "
                 "idle_poll=%s(%.1fs) session_window=%.1fs confirm_rounds=%d dry_run=%d",
+                transport_.c_str(), tcp_host_.c_str(), tcp_port_,
                 device_.c_str(), baudrate_, antenna_, scantime_ds_,
                 idle_poll_enabled_ ? "on" : "off", idle_interval_sec_,
                 session_duration_sec_, final_confirm_rounds_, dry_run_);
@@ -479,7 +504,7 @@ class DriverRfidNode : public rclcpp::Node {
         publish_device_alarm("rfid-reader-link", "RFID_READER_LINK",
                              robot_msgs::msg::AlarmEvent::LEVEL_CRITICAL,
                              robot_msgs::msg::AlarmEvent::STATUS_CLEARED,
-                             "RFID 读写器链路已恢复: " + device_);
+                             "RFID 读写器链路已恢复: " + reader_->active_target());
       }
       return scan;
     }
@@ -519,7 +544,7 @@ class DriverRfidNode : public rclcpp::Node {
                                    char buf[8];
                                    std::snprintf(buf, sizeof(buf), "%02X", scan.sdk_ret);
                                    return std::string(buf);
-                                 }() + "），正在重连: " + device_);
+                                 }() + "），正在重连: " + reader_->active_target());
       }
       reader_->close();
       consecutive_failures_ = 0;
@@ -545,8 +570,8 @@ class DriverRfidNode : public rclcpp::Node {
   }
 
   void on_reader_opened() {
-    RCLCPP_INFO(this->get_logger(), "RFID reader opened: %s @ %d 8N1, addr=0x%02X",
-                device_.c_str(), baudrate_, reader_address_);
+    RCLCPP_INFO(this->get_logger(), "RFID reader opened: %s",
+                reader_->active_target().c_str());
     if (reader_) {
       const std::string & ant_err = reader_->last_antenna_check_error();
       if (!ant_err.empty()) {
@@ -660,6 +685,12 @@ class DriverRfidNode : public rclcpp::Node {
   }
 
   // ---- 配置 ----
+  std::string transport_ = "auto";
+  core::RfidTransport transport_enum_ = core::RfidTransport::Auto;
+  std::string tcp_host_ = "192.168.2.190";
+  int tcp_port_ = 6000;
+  uint8_t tcp_reader_address_ = 0xFF;
+  int tcp_connect_timeout_ms_ = 1500;
   std::string device_;
   int baudrate_ = 115200;
   uint8_t reader_address_ = 0;

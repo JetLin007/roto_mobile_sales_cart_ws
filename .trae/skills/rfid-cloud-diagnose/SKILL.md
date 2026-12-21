@@ -19,7 +19,7 @@ bash /data/workspace/roto_mobile_sales_cart_ws/.trae/skills/rfid-cloud-diagnose/
 
 | 命令 | 作用 | 有无副作用 |
 |---|---|---|
-| `status` | 容器镜像/启动时间、云 broker 与 topic 前缀（不显示密码）、`/dev/ttyUSB10` 与 `cart_485_port*`、近 15 分钟 RFID/云桥/SQLite 日志、`/state/get` | 只读 |
+| `status` | 容器镜像/启动时间、云 broker 与 topic 前缀（不显示密码）、`/dev/ttyUSB10`、RFID TCP `192.168.2.190:6000` 探活与 `cart_485_port*`、近 15 分钟 RFID/云桥/SQLite 日志、`/state/get` | 只读 |
 | `probe [duration_ms]` | 向 `/rfid/session/start` 发一条真机盘点会话（默认 10000ms，task_id 自动唯一） | 真实驱动扫描 + 云端会多一条诊断 FINAL |
 | `capture [seconds]` | 用 `/etc/roto/mqtt-auth.env` 凭据订阅云端 `cart/<车>/rfid/inventory`，原始 JSON 落 `/tmp/rfid_capture_*.log` 并统计帧数/FINAL | 只读订阅 |
 | `retain-check` | **不发探针**全新订阅 3s，用 `-F '%t retain=%r'` 判定 broker 是否保留最后一帧 FINAL | 只读订阅 |
@@ -35,12 +35,15 @@ bash /data/workspace/roto_mobile_sales_cart_ws/.trae/skills/rfid-cloud-diagnose/
 - **FINAL 帧 MQTT retain=true（2026-12-20 修复，镜像 `roto-builder-fixed:rfid-phase2` ≥ `sha256:ab6d45502a76`）**：`mqtt_cloud_bridge.cpp` 的 `publish_mqtt(..., bool retain=false)` 支持 retain，`cloud_rfid_callback` 仅对 `msg->is_final` 帧传 true；中间帧不 retain。broker 每 topic 只保留最近一条 FINAL，UI/新订阅者重连立即收到。早于该镜像的版本无 retained，表现就是"每次重启 UI 标签消失，跑一次探针又有"。
 - **容器内执行 ros2 CLI 前必须** `source /opt/ros/humble/setup.bash && source /opt/roto_ws/install/setup.bash`；生产是 domain 0 + CycloneDDS，与隔离 E2E 的 domain 47 + FastRTPS 不同。
 - **真实订单自动起会话当前被整车 FAULT(6) 挡住**：`/state/get` 返回 `关键驱动心跳超时：bms（>1500ms）`，且容器日志有 `open /dev/cart_485_port0/port1 failed: No such file or directory`（底盘/遥控 RS485 的 udev 别名或 USB 缺失）。`order_task_node` 接单门禁只接受 IDLE(1)/ORDERING，FAULT 直接回 `cmd/ack FAILED/BUSY(retryable=true)`。要验证订单全链路需先恢复 BMS/底盘或台架模拟状态；不要为此擅自重启生产容器。
-- 驱动串口 `/dev/ttyUSB10`（CH340，固件实际 115200 8N1，addr=0x00）；RFID 报文 12 字段（msg_id/task_id/action_id/transaction_id/cabinet_id/action_ids/baseline_tags/current_tags/diff_tags/is_final/verification_result/timestamp），时间在 payload 的 `timestamp`（毫秒）。
+- 驱动双通道（2026-12-20 起）：`transport=auto` 默认 **TCP 优先**（厂家 `OpenNetPort`，默认 `192.168.2.190:6000`、ComAdr=0xFF，可用 `RFID_TCP_HOST/PORT` 覆盖），失败回退串口 `/dev/ttyUSB10`（CH340，固件实际 115200 8N1，addr=0x00）；`RFID_TRANSPORT=tcp|serial` 可强制。
+- **TCP 现场网络事实（2026-12-21 真机确认）**：读写器 IP 已是 `192.168.2.190`，但网线接在 RK **eth0**（100M 口，MAC 前缀 `00:22:70`），**不是** eth1；eth1 是现场网上行（`192.168.2.2/24` + 网关 `192.168.2.1`，默认路由）。NetworkManager 连接"有线连接 1"（UUID `c3991ae9-6295-3b42-850e-b0d162bcafe7`）已固化 eth0 `192.168.2.200/32` + `192.168.2.190/32` 主机路由 + `never-default`。若 `status` 的 TCP 探活失败而设备确认有电，先查 `ip -br addr show eth0` 与 `ip route show 192.168.2.190`（NM 的 DHCP 失败循环会清掉手工 `ip addr add`，必须走 NM 配置）。
+- **TCP 预探必须保持关闭**：参数 `tcp_connect_timeout_ms` 默认 `0`。真机实测预探短连接（connect 后立即 FIN）会让读写器单连接 TCP-串口桥随后对 `OpenNetPort` 稳定回 `0x30`；若有人把它改回 >0 且日志连续 `OpenNetPort ... ret=0x30`，先置 0 重启节点/容器。厂家库不可达时自身约 1s 返回 0x30，不需要预探快速失败。
+- RFID 报文 12 字段（msg_id/task_id/action_id/transaction_id/cabinet_id/action_ids/baseline_tags/current_tags/diff_tags/is_final/verification_result/timestamp），时间在 payload 的 `timestamp`（毫秒）。
 
 ## 判读与处置决策树
 
 1. **`status` 显示容器不在/反复重启** → 看 `docker logs roto-builder` 尾部；部署用 `scripts/docker_setup_phase2.sh`（镜像 tag 固定 `roto-builder-fixed:rfid-phase2`，真机 launch，挂载 `data/roto:/var/lib/roto`；`SKIP_BUILD=1` 可只重建容器）。未经用户明确同意不要自行重建生产容器。
-2. **`/dev/ttyUSB10` 不存在或日志无 `RFID reader opened`** → 硬件/USB/串口层：宿主 `lsusb`、`dmesg | tail`、`ls -l /dev/ttyUSB*`；确认 docker run 带 `-v /dev` 与 `--privileged`。
+2. **日志无 `RFID reader opened`** → 先看打开通道：`status` 的 TCP 6000 探活与 `/dev/ttyUSB10`；auto 模式日志会分别给出 `tcp=[...] serial=[...]` 失败原因。串口缺失查 `lsusb`/`dmesg`/`ls -l /dev/ttyUSB*` 与 `-v /dev --privileged`；走网口则查读写器电源/网线——**2026-12-21 起读写器在 eth0 独立网段（eth0=192.168.2.200/32 + /32 主机路由，见上方现场事实），不要按 eth1 排查**；`OpenNetPort ret=0x30` 连续出现时优先确认 `tcp_connect_timeout_ms=0`（预探副作用）与 NM 路由是否被 DHCP 循环清除。应急可用 `RFID_TRANSPORT=serial` 临时强制串口恢复。
 3. **probe 后日志无 `RFID session START/FINAL`** → ROS 环境/DDS 域不一致：确认在容器内 source 两个 setup、`ROS_DOMAIN_ID=0`、`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`；用 `ros2 topic info /rfid/session/start -v` 与 `ros2 topic echo /cloud/rfid` 核对端点。
 4. **容器内 `/cloud/rfid` 有 FINAL 但 `capture` 0 行** → 云桥/网络/凭据：日志应有 `Connected to cloud MQTT`；核对 env-file 的 host/port/账号与 `CLOUD_MQTT_TOPIC_PREFIX`；用脚本而不是手写密码，避免口令进入 shell 历史与输出。
 5. **`capture` 有 FINAL 但云端 UI 不显示** → 问题在 UI 侧而非车端：确认 UI 连的是同一个 broker（正式云 vs 192.168.0.80 模拟器）、订阅 topic 带不带 `cart/MC-TEST-001/` 前缀（可订 `cart/MC-TEST-001/#` 或 `#` 兜底）、UI 是否按真实订单上下文过滤（诊断假任务 `TASK-DIAG-*`/`TASK-RETAIN` 不会挂到任何订单）。

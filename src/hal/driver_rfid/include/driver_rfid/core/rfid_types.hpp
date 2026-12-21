@@ -90,4 +90,19 @@ const char * sdk_error_text(int ret);
 // 0=9600 1=19200 2=38400 5=57600 6=115200 7=921600；不支持的值返回 -1
 int baud_to_code(int baud);
 
+// 读写器物理传输通道：
+//   Serial = 厂家 OpenComPort（USB 转 RS232，/dev/ttyUSB10）
+//   Tcp    = 厂家 OpenNetPort（读写器网口，手册 §3.1.5，默认 192.168.2.190:6000）
+//   Auto   = 启动/重连时按固定优先级尝试（当前 TCP 优先，失败回退串口）
+enum class RfidTransport : uint8_t {
+  Auto = 0,
+  Serial = 1,
+  Tcp = 2,
+};
+
+// 字符串 → 传输枚举（大小写/空白不敏感）。合法值：auto/serial/tcp（兼容 uart/network）。
+// 无法识别时返回 false，由调用方决定告警与回退（不静默改写用户配置）。
+bool transport_from_string(const std::string & value, RfidTransport * out);
+const char * transport_name(RfidTransport transport);
+
 }  // namespace driver_rfid::core
