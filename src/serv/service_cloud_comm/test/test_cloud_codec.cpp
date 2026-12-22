@@ -243,17 +243,45 @@ TEST(CloudCodecEncode, CartStateNormalFullStructure) {
   s.header.msg_id = "st1"; s.header.timestamp_ms = 300;
   s.cart_id = kCart;
   s.system_state = robot_msgs::msg::CartState::STATE_IDLE;
-  s.battery.soc = 85; s.battery.voltage = 48.2f; s.battery.is_charging = false;
+  s.battery.soc = 85;
+  s.battery.voltage = 48.2f;
+  s.battery.current_a = -3.25f;
+  s.battery.temperature = 31.5f;
+  s.battery.is_charging = true;
+  s.battery.health = 97;
+  s.battery.source = robot_msgs::msg::BatteryStatus::SOURCE_BMS;
   s.location.valid = true; s.location.latitude = 31.23; s.location.longitude = 121.47;
   s.chassis.online = true; s.chassis.estop = false;
   json j = encode_cart_state(s);
   EXPECT_EQ(j["system_state"], "IDLE");
   EXPECT_EQ(j["battery"]["soc"], 85);
   EXPECT_FLOAT_EQ(j["battery"]["voltage"], 48.2f);
+  EXPECT_FLOAT_EQ(j["battery"]["current_a"], -3.25f);
+  EXPECT_FLOAT_EQ(j["battery"]["temperature"], 31.5f);
+  EXPECT_EQ(j["battery"]["is_charging"], true);
+  EXPECT_EQ(j["battery"]["health"], 97);
+  EXPECT_EQ(j["battery"]["source"], 0);
   EXPECT_EQ(j["location"]["latitude"], 31.23);
   EXPECT_TRUE(j["chassis"]["online"]);
   EXPECT_TRUE(j["inventory"].is_array());
   EXPECT_TRUE(j["peripherals"].is_array());
+}
+
+TEST(CloudCodecEncode, CartStateBatteryUnknownSentinelsPassThrough) {
+  robot_msgs::msg::CartState s;
+  s.header.msg_id = "st-battery-unknown";
+  s.header.timestamp_ms = 301;
+  s.cart_id = kCart;
+  s.system_state = robot_msgs::msg::CartState::STATE_IDLE;
+  s.battery.temperature = -127.0f;
+  s.battery.health = 255;
+  s.battery.source = robot_msgs::msg::BatteryStatus::SOURCE_ESTIMATED;
+
+  json j = encode_cart_state(s);
+
+  EXPECT_FLOAT_EQ(j["battery"]["temperature"], -127.0f);
+  EXPECT_EQ(j["battery"]["health"], 255);
+  EXPECT_EQ(j["battery"]["source"], 1);
 }
 
 TEST(CloudCodecEncode, CartStateLocationNullWhenInvalid) {

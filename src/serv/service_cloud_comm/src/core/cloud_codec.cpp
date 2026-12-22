@@ -756,7 +756,11 @@ json encode_cart_state(const robot_msgs::msg::CartState & s) {
   json bat;
   bat["soc"] = s.battery.soc;
   bat["voltage"] = s.battery.voltage;
+  bat["current_a"] = s.battery.current_a;
+  bat["temperature"] = s.battery.temperature;
   bat["is_charging"] = s.battery.is_charging;
+  bat["health"] = s.battery.health;
+  bat["source"] = s.battery.source;
   j["battery"] = std::move(bat);
 
   json inv = json::array();

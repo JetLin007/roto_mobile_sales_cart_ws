@@ -15,11 +15,36 @@
 # ================================================================
 
 # ----------------------------------------------------------------
-# CH9344 Hub A — USB3 路径 3-1.4 (8 路 485)
-# 两片 CH9344 共享 VID=1a86 PID=55d9，无独立 serial
-# 只能用 KERNEL== 前缀 + VID/PID 双保险稳定匹配
-# TODO_REMAP_AFTER_VERIFY: 单设备验证后改成 cart_485_chassis / cart_485_bms / ...
+# CH9344 Hub A — 物理 USB 路径 3-1.4 (8 路 485)
+# 两片 CH9344 共享 VID=1a86 PID=55d9，无独立 serial；且重枚举后内核名基址会
+# 漂移，因此优先使用下面的“物理路径 + 通道号(mod 8)”稳定匹配，KERNEL== 静态
+# 映射仅作兜底。
+# 端口分配（2026-12-21 现场确认；BMS 地址 2026-12-21 真机实测为 1）：
+#   port0=底盘 STM32   port1=2.4G 遥控器   port2=语音模块1   port3=语音模块2
+#   port4=PYLON 派能 BMS（9600 8N1 slave=1，自有 HEX-ASCII 协议，非 Modbus）
+# port4 另由稳定块挂语义别名 cart_485_bms（见下）。
 # ----------------------------------------------------------------
+# 物理通道稳定别名（2026-12-22 新增，优先于下方按内核名的静态映射）
+#
+# 故障现象：CH9344 在 USB -19（ENODEV）掉线重枚举后，ch9344 驱动分配的
+# tty 编号基址会整体后移（实测同一颗位于物理口 3-1.4 的 8 口芯片：开机为
+# ttyCH9344USB0~7，重枚举后变成 ttyCH9344USB8~15）。按 KERNEL=="...USB4"
+# 写死的别名随之消失，BMS 节点打不开 /dev/cart_485_port4，只能持续发 80% 兜底。
+#
+# 8 个口共用同一 USB 接口 3-1.4:1.0（bInterfaceNumber 全为 00），sysfs 无独立
+# 通道属性；但芯片通道号恒等于“内核名后缀 mod 8”（base=0 时 USB4=ch4；
+# base=8 时 USB12=ch4，2026-12-21/22 两天真机实测一致）。用 PROGRAM 现场算
+# 通道号，生成与枚举基址无关的 cart_485_port0~7；ch4 额外挂 cart_485_bms。
+# 仅对物理路径 KERNELS=="3-1.4" 的 Hub A 芯片生效，避免与第二颗 CH9344 冲突。
+# 验证：
+#   udevadm control --reload-rules && udevadm trigger --subsystem-match=tty
+#   readlink -f /dev/cart_485_bms      # 当前应解析到 .../ttyCH9344USB<base+4>
+#   readlink -f /dev/cart_485_port4   # 与 cart_485_bms 指向同一 tty 设备
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'k=%k; n=${k#ttyCH9344USB}; echo $((n % 8))'", SYMLINK+="cart_485_port%c", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'k=%k; n=${k#ttyCH9344USB}; echo $((n % 8))'", RESULT=="4", SYMLINK+="cart_485_bms"
+
+# ---- 以下为按内核名的静态映射（保留作旧内核/第二颗 CH9344 的兜底）----
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB0",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port0",  GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB1",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port1",  GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB2",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port2",  GROUP="dialout", MODE:="0660"
@@ -41,6 +66,28 @@ SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB12", ATTRS{idVendor}=="1a86", ATTRS{idPro
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB13", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port13", GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB14", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port14", GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB15", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port15", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# 语义别名（2026-12-21 已确认并启用）
+#
+# BMS 物理口 = Hub A（USB 路径 3-1.4）的通道 4，稳定别名 cart_485_port4。
+# cart_485_bms 语义链接由文件前部“物理通道稳定别名”块（PROGRAM 按内核名后缀
+# mod 8 算通道号）生成，可兼容 CH9344 重枚举后 ttyCH9344USB4 -> USB12 的编号
+# 漂移；config/cart_config.json BMS-01 的 alias 与 launch 默认均使用稳定路径。
+#
+# 部署/更新：
+#   sudo cp udev/99-cart.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#   ls -l /dev/cart_485_bms /dev/cart_485_port4   # 两者指向同一 ttyCH9344USB<base+4>（base 实测为 0 或 8）
+#
+# 备注：PYLON 走自有 HEX-ASCII 协议（非 Modbus RTU），scan_all_485.sh /
+# modbus_scan.py 发 Modbus 帧扫不到 BMS；换口排查时用 driver_bms 节点本身：
+#   ros2 run driver_bms driver_bms_node --ros-args \
+#     -p serial_port:=/dev/cart_485_portN -p request_timeout_ms:=800 -p retries:=0
+# 日志出现 “BMS link ONLINE” 的端口即 BMS。
+# ----------------------------------------------------------------
+# 旧的写死 KERNEL=="ttyCH9344USB4" 的 cart_485_bms 规则已移除：重枚举后该内核名
+# 可能不存在（实测漂移为 USB12）。别名统一由文件前部 3-1.4 + 通道4 的稳定块生成。
 
 # ----------------------------------------------------------------
 # 咖啡机 USB-TTL (VID=1a86 PID=7523 — WCH CH340/CH9102)

@@ -28,6 +28,10 @@ public:
     this->declare_parameter<double>("high_voltage_threshold", 52.0);  // V 高于此 → 过充/过压保护 1004
     this->declare_parameter<double>("overcurrent_threshold_a", 30.0); // |I| ≥ 此且 < 短路阈值 → 过流保护 1006
     this->declare_parameter<double>("short_circuit_current_a", 100.0);// |I| ≥ 此 → 短路保护 1007
+    // 是否启用基于 BatteryStatus 数值的 1001~1007 阈值告警。
+    // 真实板端由 driver_bms 上报协议原生 bitfield 保护告警（BMS_* 语义码），
+    // launch_board 置 false 避免同一故障双发；仿真/无 BMS 原生驱动场景保持 true。
+    this->declare_parameter<bool>("enable_bms_threshold_alarms", true);
     cart_id_ = this->get_parameter("cart_id").as_string();
 
     sub_bms_ = this->create_subscription<robot_msgs::msg::BatteryStatus>(
@@ -100,6 +104,8 @@ private:
   // 区间互斥避免语义重叠：低电=[od,low_soc)、过放=[0,od)；过流=[oc,sc)、短路=[sc,∞)。
   void bms_callback(const robot_msgs::msg::BatteryStatus::SharedPtr msg) {
     if (burst_active_) return;  // burst 模式下由 burst 统一管理 BMS 告警，跳过数据驱动避免重复
+    // 板端真实 BMS 由 driver_bms 协议原生 bitfield 告警负责，关闭数值阈值段防双发
+    if (!this->get_parameter("enable_bms_threshold_alarms").as_bool()) return;
     using A = robot_msgs::msg::AlarmEvent;
     const int low_soc = get_parameter("low_soc_threshold").as_int();
     const int od_soc = get_parameter("overdischarge_soc_threshold").as_int();

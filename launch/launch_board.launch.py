@@ -70,6 +70,18 @@ RFID_MIDDLE_FRAME_INTERVAL_SEC = float(
 RFID_SETTLEMENT_GATE_ENABLED = _env_bool('RFID_SETTLEMENT_GATE_ENABLED', True)
 RFID_FINAL_TIMEOUT_SEC = float(os.environ.get('RFID_FINAL_TIMEOUT_SEC', '60'))
 
+# PYLON 派能磷酸铁锂 BMS（cart_config.json BMS-01）：RS485 /dev/cart_485_port4，
+# 9600 8N1，从站地址 1（2026-12-21 真机实测；旧文档/配置误写为 2，slave=2 时从站
+# 无应答，节点持续发 80% 兜底数据，表现为云端恒显 80%），PYLON V1.0.10 HEX-ASCII 帧。
+# 物理口映射（2026-12-21 现场确认，12-22 补充）：port0=底盘 / port1=遥控器 /
+# port2,3=语音模块1,2 / port4=BMS。CH9344 掉线重枚举后内核名会整体漂移
+# （实测 ttyCH9344USB4 -> ttyCH9344USB12，物理通道号=内核名后缀 mod 8 不变），
+# cart_485_port4 与语义名 cart_485_bms 由 udev/99-cart.rules 按物理 USB 口 3-1.4 +
+# 通道号稳定绑定，与 cart_485_port4 指向同一设备，不随内核编号变化。
+# 现场若改了电池波特率/从站地址，设环境变量 BMS_BAUDRATE / BMS_SLAVE_ID 覆盖。
+BMS_BAUDRATE = int(os.environ.get('BMS_BAUDRATE', '9600'))
+BMS_SLAVE_ID = int(os.environ.get('BMS_SLAVE_ID', '1'))
+
 
 # 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
 # 配置 CLOUD_MQTT_TOPIC_PREFIX 后全部加前缀，落在设备账号被授权的 cart/<device_id>/# 命名空间。
@@ -156,6 +168,12 @@ def generate_launch_description():
                               description='是否启动 UHF RFID 读写器驱动 driver_rfid（默认 auto：TCP 192.168.2.190:6000 优先，回退 /dev/ttyUSB10 115200 RS232；可用 RFID_TRANSPORT/RFID_TCP_*/RFID_BAUDRATE 覆盖）'),
         DeclareLaunchArgument('rfid_serial_port', default_value='/dev/ttyUSB10',
                               description='UHF RFID 读写器 RS232 串口（RK3588 当前枚举为 ttyUSB10）'),
+        DeclareLaunchArgument('bms_enabled', default_value='true',
+                              description='是否启动 PYLON BMS 驱动 driver_bms（/dev/cart_485_port4 9600 slave=1；'
+                                          '串口故障时发固定健康兜底数据 + BMS_LINK_DOWN 告警，不阻塞 state_mgr 自检）'),
+        DeclareLaunchArgument('bms_serial_port', default_value='/dev/cart_485_port4',
+                              description='PYLON 派能 BMS 的 RS485 串口（udev 按物理 USB 口 3-1.4 + 通道4 生成稳定别名；'
+                                          'cart_485_port4 与语义别名 cart_485_bms 等价，不随 ttyCH9344USB 编号漂移）'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
@@ -196,6 +214,24 @@ def generate_launch_description():
                  'publish_intermediate_frames': RFID_PUBLISH_INTERMEDIATE,
                  'middle_frame_interval_sec': RFID_MIDDLE_FRAME_INTERVAL_SEC,
              }]),
+        # PYLON 派能 BMS：RS485 9600 8N1 slave=BMS_SLAVE_ID（默认 1），0x42 定点数遥测 1Hz。
+        # 发布 /battery/status（state_mgr 关键驱动心跳 + alarm_warn 阈值 + 云端
+        # state/report.battery）与 /alarm（协议原生 bitfield 保护告警，code=BMS_*）。
+        # 节点内部 worker 线程跑阻塞事务，独立 1Hz timer 保活发布；串口打不开或
+        # 连续 3 次事务失败时改发固定健康兜底数据并报 BMS_LINK_DOWN，不退出。
+        Node(package='driver_bms', executable='driver_bms_node', name='driver_bms',
+             condition=IfCondition(LaunchConfiguration('bms_enabled')),
+             parameters=[{
+                 'serial_port': LaunchConfiguration('bms_serial_port'),
+                 'baudrate': BMS_BAUDRATE,
+                 'slave_id': BMS_SLAVE_ID,
+                 'poll_hz': 1.0,
+                 'publish_hz': 1.0,
+                 'request_timeout_ms': 3000,
+                 'retries': 2,
+                 'module_id': 'BMS-01',
+                 'cart_id': CART_ID,
+             }]),
 
         # ---- Service 层 ----
         # state_mgr：整车状态机 + 指令仲裁（/remote/cmd RC > /motion/command CLOUD
@@ -223,7 +259,12 @@ def generate_launch_description():
                  'rfid_settlement_gate_enabled': RFID_SETTLEMENT_GATE_ENABLED,
                  'rfid_final_timeout_sec': RFID_FINAL_TIMEOUT_SEC,
              }]),
-        Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn'),
+        # 真实硬件板：BMS 告警以 driver_bms 解析的协议原生 bitfield 保护位为准
+        # （BMS_VOLT_*/BMS_CUR_*/BMS_SYS_*，含 FET/MOS/采样/NTC 等阈值算不出的故障），
+        # 关闭 app_alarm_warn 基于 BatteryStatus 数值的 1001~1007 阈值段，避免同一
+        # 故障双发。仿真 launch_board_sim 不设此参数，保持默认 true（由 bms_sim 触发）。
+        Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn',
+             parameters=[{'enable_bms_threshold_alarms': False}]),
 
         # ota_app: 统一节点名为 app_ota_manager (之前 launch 叫 service_ota_app,
         #          手动跑叫 app_ota_manager, 导致验证脚本 grep 不准)

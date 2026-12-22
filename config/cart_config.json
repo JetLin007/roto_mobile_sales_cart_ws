@@ -89,7 +89,7 @@
     {"module_id": "ICE-01",    "target": "ICE_CREAM_CABINET",     "alias": "/dev/cart_485_ice",    "slave_id": 1, "poll_hz": 1, "command_timeout_ms": 20000},
     {"module_id": "MERCH-01",  "target": "MERCHANDISE_CABINET",   "alias": "/dev/cart_485_fridge", "slave_id": 1, "poll_hz": 1, "command_timeout_ms": 5000},
     {"module_id": "FRIDGE-01", "target": "DRINK_FRIDGE",          "alias": "/dev/cart_485_drink",  "slave_id": 1, "poll_hz": 1, "command_timeout_ms": 5000},
-    {"module_id": "BMS-01",    "target": "BMS",                   "alias": "/dev/cart_485_bms",    "slave_id": 2, "poll_hz": 1, "command_timeout_ms": 3000}
+    {"module_id": "BMS-01",    "target": "BMS",                   "alias": "/dev/cart_485_bms",    "slave_id": 1, "poll_hz": 1, "command_timeout_ms": 3000}
   ],
   "cameras": [
     {"module_id": "CAM-FRONT", "alias": "/dev/cart_cam_front", "width": 1280, "height": 720, "fps": 15},
