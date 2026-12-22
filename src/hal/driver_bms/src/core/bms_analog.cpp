@@ -222,6 +222,46 @@ BmsAnalogData parse_analog_info(const pylon::Bytes & info_raw) {
   return d;
 }
 
+bool low_soc_threshold_active(float soc_percent,
+                              const LowSocThresholdPolicy & policy,
+                              bool already_active) {
+  if (!std::isfinite(soc_percent) ||
+      !std::isfinite(policy.activate_percent) ||
+      !std::isfinite(policy.clear_hysteresis_percent) ||
+      policy.activate_percent <= 0.0f || policy.activate_percent > 100.0f) {
+    return false;
+  }
+
+  const float hysteresis = std::max(0.0f, policy.clear_hysteresis_percent);
+  const float clear_at = std::min(100.0f, policy.activate_percent + hysteresis);
+  return already_active ? (soc_percent < clear_at)
+                        : (soc_percent <= policy.activate_percent);
+}
+
+void append_synthetic_low_soc_alarm(std::vector<DecodedAlarm> * alarms,
+                                    const BmsAnalogData & data,
+                                    const LowSocThresholdPolicy & policy,
+                                    bool already_active) {
+  if (alarms == nullptr || !data.soc.has_value()) return;
+
+  const bool already_has_code =
+      std::any_of(alarms->begin(), alarms->end(),
+                  [](const DecodedAlarm & alarm) {
+                    return alarm.code == kLowSocAlarmCode;
+                  });
+  if (already_has_code) return;
+
+  if (!low_soc_threshold_active(*data.soc, policy, already_active)) return;
+
+  const int rounded_soc =
+      std::clamp(static_cast<int>(std::lround(*data.soc)), 0, 100);
+  alarms->push_back(DecodedAlarm{
+      kLowSocAlarmCode,
+      "低电量报警: SOC=" + std::to_string(rounded_soc) + "%",
+      AlarmGrade::kWarning,
+  });
+}
+
 std::vector<DecodedAlarm> decode_active_alarms(const BmsAnalogData & d) {
   std::vector<DecodedAlarm> out;
   append_set_bits(d.voltage_state, kVoltageAlarms,

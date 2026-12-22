@@ -76,6 +76,28 @@ struct DecodedAlarm {
   AlarmGrade grade;
 };
 
+// 与 alarm_state bit7 的原生低电量码保持一致；BMS 未置位时节点可用 SOC 阈值合成。
+inline constexpr const char * kLowSocAlarmCode = "BMS_SYS_LOW_SOC";
+
+// SOC 阈值合成低电量告警的判定参数。迟滞用于避免 SOC 在阈值附近抖动导致 ACTIVE/CLEARED 风暴。
+struct LowSocThresholdPolicy {
+  float activate_percent = 10.0f;
+  float clear_hysteresis_percent = 2.0f;
+};
+
+// 纯阈值判定：未激活时 SOC <= activate_percent 触发；已激活时需回升到
+// activate_percent + clear_hysteresis_percent 才清除。非法 SOC/阈值返回 false。
+bool low_soc_threshold_active(float soc_percent,
+                              const LowSocThresholdPolicy & policy,
+                              bool already_active);
+
+// 若 BMS 原生 alarm_state 未给出 BMS_SYS_LOW_SOC，且 SOC 阈值策略命中，则追加一条
+// 同码 WARNING。已有同码（含原生位）时不重复追加。
+void append_synthetic_low_soc_alarm(std::vector<DecodedAlarm> * alarms,
+                                    const BmsAnalogData & data,
+                                    const LowSocThresholdPolicy & policy,
+                                    bool already_active);
+
 // 解码 voltage_state / current_state / alarm_state 中当前置位的全部告警。
 // 信息位（充放电方向、电流倍率、电池状态机）不作为告警返回。
 std::vector<DecodedAlarm> decode_active_alarms(const BmsAnalogData & data);

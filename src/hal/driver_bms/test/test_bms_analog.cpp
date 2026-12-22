@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <vector>
 
 #include "driver_bms/core/bms_analog.hpp"
@@ -12,7 +13,10 @@
 
 using driver_bms::bms::AlarmGrade;
 using driver_bms::bms::BmsAnalogData;
+using driver_bms::bms::LowSocThresholdPolicy;
+using driver_bms::bms::append_synthetic_low_soc_alarm;
 using driver_bms::bms::decode_active_alarms;
+using driver_bms::bms::low_soc_threshold_active;
 using driver_bms::bms::parse_analog_info;
 using driver_bms::pylon::build_frame;
 using driver_bms::pylon::Bytes;
@@ -144,6 +148,59 @@ TEST(BmsAnalog, DecodesCurrentProtectionBits) {
   EXPECT_TRUE(has_code(alarms, "BMS_CUR_SHORT_CIRCUIT_PROT"));
   EXPECT_TRUE(has_code(alarms, "BMS_CUR_DISCHARGE_OC1_PROT"));
   EXPECT_FALSE(has_code(alarms, "BMS_CUR_CHARGE_OC_PROT"));
+}
+
+TEST(BmsAnalog, LowSocThresholdUsesHysteresis) {
+  constexpr LowSocThresholdPolicy kPolicy{10.0f, 2.0f};
+
+  EXPECT_FALSE(low_soc_threshold_active(10.01f, kPolicy, false));
+  EXPECT_TRUE(low_soc_threshold_active(10.0f, kPolicy, false));
+  EXPECT_TRUE(low_soc_threshold_active(8.23f, kPolicy, false));
+
+  // 已激活后，SOC 在 [10, 12) 区间保持 ACTIVE，达到 12% 才允许 CLEARED。
+  EXPECT_TRUE(low_soc_threshold_active(11.99f, kPolicy, true));
+  EXPECT_FALSE(low_soc_threshold_active(12.0f, kPolicy, true));
+
+  EXPECT_FALSE(low_soc_threshold_active(9.0f, LowSocThresholdPolicy{0.0f, 2.0f}, false));
+  EXPECT_FALSE(low_soc_threshold_active(std::nanf(""), kPolicy, false));
+}
+
+TEST(BmsAnalog, AppendsSyntheticLowSocWithoutDuplicatingNativeCode) {
+  constexpr LowSocThresholdPolicy kPolicy{10.0f, 2.0f};
+
+  BmsAnalogData low_without_native_bit;
+  low_without_native_bit.soc = 8.23f;
+  low_without_native_bit.alarm_state = 0x0023;  // 真机快照：UVP 来自 voltage_state，低 SOC bit7=0
+  auto alarms = decode_active_alarms(low_without_native_bit);
+  const std::size_t native_count = alarms.size();
+  append_synthetic_low_soc_alarm(&alarms, low_without_native_bit, kPolicy, false);
+
+  ASSERT_EQ(alarms.size(), native_count + 1);
+  const auto & synthetic = alarms.back();
+  EXPECT_EQ(synthetic.code, "BMS_SYS_LOW_SOC");
+  EXPECT_EQ(synthetic.grade, AlarmGrade::kWarning);
+  EXPECT_NE(synthetic.message.find("SOC=8%"), std::string::npos);
+
+  // 原生 alarm_state.bit7 已给同码时，不重复追加。
+  BmsAnalogData native_low_soc;
+  native_low_soc.soc = 8.0f;
+  native_low_soc.alarm_state = 0x0080;
+  auto native_alarms = decode_active_alarms(native_low_soc);
+  const std::size_t count_with_native = native_alarms.size();
+  append_synthetic_low_soc_alarm(&native_alarms, native_low_soc, kPolicy, false);
+  EXPECT_EQ(native_alarms.size(), count_with_native);
+
+  // 高于阈值且未激活时不追加；无 SOC 数据时保持未知，不合成。
+  BmsAnalogData high_soc;
+  high_soc.soc = 11.0f;
+  auto high_alarms = decode_active_alarms(high_soc);
+  append_synthetic_low_soc_alarm(&high_alarms, high_soc, kPolicy, false);
+  EXPECT_FALSE(has_code(high_alarms, "BMS_SYS_LOW_SOC"));
+
+  BmsAnalogData unknown_soc;
+  auto unknown_alarms = decode_active_alarms(unknown_soc);
+  append_synthetic_low_soc_alarm(&unknown_alarms, unknown_soc, kPolicy, false);
+  EXPECT_FALSE(has_code(unknown_alarms, "BMS_SYS_LOW_SOC"));
 }
 
 TEST(BmsAnalog, ToleratesTruncatedAndEmpty) {

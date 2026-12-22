@@ -92,6 +92,17 @@ class DriverBmsNode : public rclcpp::Node {
     reconnect_interval_ms_ = this->declare_parameter<int>("reconnect_interval_ms", 3000);
     max_link_failures_ = this->declare_parameter<int>("max_link_failures", 3);
 
+    // BMS 固件未置 alarm_state.bit7 时，用 SOC 阈值补一条同码低电量 WARNING。
+    // 真实 US3000 在 SOC≈8% 时仍可能只置 UVP/LED，因此默认 10% 兜底运营告警。
+    low_soc_threshold_percent_ =
+        this->declare_parameter<int>("low_soc_threshold_percent", 10);
+    low_soc_clear_hysteresis_percent_ =
+        this->declare_parameter<int>("low_soc_clear_hysteresis_percent", 2);
+    low_soc_threshold_percent_ =
+        std::clamp(low_soc_threshold_percent_, 0, 100);
+    low_soc_clear_hysteresis_percent_ =
+        std::clamp(low_soc_clear_hysteresis_percent_, 0, 20);
+
     // ---- 云端/拓扑标识 ----
     module_id_ = this->declare_parameter<std::string>("module_id", "BMS-01");
     cart_id_ = this->declare_parameter<std::string>("cart_id", "cart-0000001");
@@ -205,6 +216,17 @@ class DriverBmsNode : public rclcpp::Node {
   // ------------------------------------------------------------------
   void reconcile_alarms(const driver_bms::bms::BmsAnalogData & data) {
     auto current = driver_bms::bms::decode_active_alarms(data);
+
+    // 与原生 BMS_SYS_LOW_SOC(alarm_state.bit7) 共用同一稳定码；原生位置位时
+    // append 函数会去重，未置位且 SOC 低于阈值时合成 WARNING。
+    const driver_bms::bms::LowSocThresholdPolicy low_soc_policy{
+        static_cast<float>(low_soc_threshold_percent_),
+        static_cast<float>(low_soc_clear_hysteresis_percent_)};
+    const bool low_soc_already_active =
+        active_alarms_.find(driver_bms::bms::kLowSocAlarmCode) != active_alarms_.end();
+    driver_bms::bms::append_synthetic_low_soc_alarm(
+        &current, data, low_soc_policy, low_soc_already_active);
+
     std::set<std::string> seen;
 
     for (const auto & a : current) {
@@ -342,6 +364,8 @@ class DriverBmsNode : public rclcpp::Node {
   int retry_delay_ms_{300};
   int reconnect_interval_ms_{3000};
   int max_link_failures_{3};
+  int low_soc_threshold_percent_{10};
+  int low_soc_clear_hysteresis_percent_{2};
   std::string module_id_;
   std::string cart_id_;
   uint8_t fallback_soc_{80};

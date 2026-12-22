@@ -81,6 +81,9 @@ RFID_FINAL_TIMEOUT_SEC = float(os.environ.get('RFID_FINAL_TIMEOUT_SEC', '60'))
 # 现场若改了电池波特率/从站地址，设环境变量 BMS_BAUDRATE / BMS_SLAVE_ID 覆盖。
 BMS_BAUDRATE = int(os.environ.get('BMS_BAUDRATE', '9600'))
 BMS_SLAVE_ID = int(os.environ.get('BMS_SLAVE_ID', '1'))
+BMS_LOW_SOC_THRESHOLD_PERCENT = int(os.environ.get('BMS_LOW_SOC_THRESHOLD_PERCENT', '10'))
+BMS_LOW_SOC_CLEAR_HYSTERESIS_PERCENT = int(
+    os.environ.get('BMS_LOW_SOC_CLEAR_HYSTERESIS_PERCENT', '2'))
 
 
 # 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
@@ -229,6 +232,8 @@ def generate_launch_description():
                  'publish_hz': 1.0,
                  'request_timeout_ms': 3000,
                  'retries': 2,
+                 'low_soc_threshold_percent': BMS_LOW_SOC_THRESHOLD_PERCENT,
+                 'low_soc_clear_hysteresis_percent': BMS_LOW_SOC_CLEAR_HYSTERESIS_PERCENT,
                  'module_id': 'BMS-01',
                  'cart_id': CART_ID,
              }]),
