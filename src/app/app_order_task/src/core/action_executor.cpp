@@ -74,13 +74,15 @@ void SimulatedExecutor::start(const std::string & task_id,
     push(timing_.make_ms, make_result(action.action_id, action.module_id,
                                       PR::STATUS_PRODUCED, qty, 0, "done", 100));
   } else {
-    // 柜体开锁：执行中 → 已开锁 → 已关门 → 已取货
+    // 柜体开锁：执行中 → 已开锁(success=0：货未取走) → 已关门(success=0)
+    // → 已取货(success=qty：取货核验确认的实际领取数量)。协议 §2.2.12 禁止
+    // 在开锁/关门中间态上报领取数量，否则与任务终态字段冲突被云端拒收入库。
     push(0, make_result(action.action_id, action.module_id, PR::STATUS_EXECUTING,
                         0, 0, "unlocking", 10));
     push(timing_.unlock_ms, make_result(action.action_id, action.module_id,
-                                        PR::STATUS_UNLOCKED, qty, 0, "unlocked", 60));
+                                        PR::STATUS_UNLOCKED, 0, 0, "unlocked", 60));
     push(timing_.unlock_ms + timing_.close_ms,
-         make_result(action.action_id, action.module_id, PR::STATUS_DOOR_CLOSED, qty, 0,
+         make_result(action.action_id, action.module_id, PR::STATUS_DOOR_CLOSED, 0, 0,
                      "door_closed", 80));
     push(timing_.unlock_ms + timing_.close_ms + timing_.pickup_ms,
          make_result(action.action_id, action.module_id, PR::STATUS_PICKED_UP, qty, 0,

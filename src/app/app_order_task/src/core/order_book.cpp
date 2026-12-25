@@ -67,10 +67,13 @@ bool TaskRecord::all_final() const {
 }
 
 // ---- 工具：动作是否终态（协议 4.1 is_final 语义）----
+// UNLOCKED/DOOR_CLOSED 不是终态：开锁/关门只代表物理开门，商品尚未经取货核验
+// 确认；柜体动作终态为 PICKED_UP（或 FAILED/CANCELLED/EXPIRED/UNKNOWN）。
+// 若把 UNLOCKED 置 is_final，任务会在"门已开、货未取"时提前 DONE/SUCCESS，
+// 与 success_qty>0 冲突被云端拒收入库（2026-12-24 ICE-01 联调事故）。
 static bool is_final_status(uint8_t s) {
-  return s == TA::ST_PRODUCED || s == TA::ST_UNLOCKED || s == TA::ST_DOOR_CLOSED ||
-         s == TA::ST_PICKED_UP || s == TA::ST_FAILED || s == TA::ST_CANCELLED ||
-         s == TA::ST_EXPIRED;
+  return s == TA::ST_PRODUCED || s == TA::ST_PICKED_UP || s == TA::ST_FAILED ||
+         s == TA::ST_CANCELLED || s == TA::ST_EXPIRED || s == TA::ST_UNKNOWN;
 }
 
 // ---- 数量恒等式锁存（契约清单 74 行）----
@@ -346,6 +349,12 @@ void OrderBook::update_action_status(robot_msgs::msg::TaskAction & a,
   a.status = res.status;
   a.success_qty = res.success_qty;
   a.failed_qty = res.failed_qty;
+  // 协议 §2.2.12：UNLOCKED/DOOR_CLOSED 为开锁/关门中间态，商品尚未被取走，
+  // 领取数量只能由 PICKED_UP（取货核验）结算上报；执行器/驱动在此两态带的
+  // success_qty 一律夹为 0，防止"开锁即 success>0"与终态字段冲突被云端拒收。
+  if (a.status == TA::ST_UNLOCKED || a.status == TA::ST_DOOR_CLOSED) {
+    a.success_qty = 0;
+  }
   if (!res.error_code.empty()) a.error_code = res.error_code;
   if (!res.stage.empty()) a.stage = res.stage;
   a.progress = res.progress;  // -1 = null
@@ -408,10 +417,16 @@ OrderBook::ApplyResult OrderBook::apply_result(
 
   const bool was_final = a.is_final;
   const uint8_t prev_status = a.status;
+  const int16_t prev_progress = a.progress;
+  const std::string prev_stage = a.stage;
 
   update_action_status(a, res);
 
+  // progress/stage 属于展示字段：即使状态与数量未变（如 RFID 已先裁决终态，
+  // 执行器随后补来 100%/picked_up 同态帧），也必须判定为变化并发新版本事件，
+  // 否则 Kiosk/云端会一直停留在旧进度（如“已取餐 60%”）。
   const bool changed = (!was_final) || (prev_status != a.status) ||
+                       (prev_progress != a.progress) || (prev_stage != a.stage) ||
                        (a.success_qty != res.success_qty) || (a.failed_qty != res.failed_qty);
   if (changed) {
     ++rec.event_version;
@@ -599,6 +614,14 @@ OrderBook::ApplyRfidResult OrderBook::apply_rfid_inventory(const RI & inv) {
     a.is_final = true;
     a.unexecuted = false;
     a.error_code = std::move(new_error);
+    // 权威取货终裁同时收敛展示字段：RFID FINAL 常紧跟 UNLOCKED(progress=60)
+    // 到达，若只翻转 status 而保留旧的 progress/stage，task/event 会出现
+    // “PICKED_UP 已取餐却仍显示 60%”的矛盾帧（Kiosk 时间线/云端 UI）。
+    // stage 口径与 SimulatedExecutor 取货终态（"picked_up",100）保持一致。
+    if (a.status == TA::ST_PICKED_UP) {
+      a.progress = 100;
+      a.stage = "picked_up";
+    }
     enforce_quantity_invariant(a);
 
     bool action_changed = false;
@@ -606,6 +629,7 @@ OrderBook::ApplyRfidResult OrderBook::apply_rfid_inventory(const RI & inv) {
         a.failed_qty != before.failed_qty || a.cancelled_qty != before.cancelled_qty ||
         a.pending_qty != before.pending_qty || a.unknown_qty != before.unknown_qty ||
         a.is_final != before.is_final || a.unexecuted != before.unexecuted ||
+        a.progress != before.progress || a.stage != before.stage ||
         a.error_code != before.error_code) {
       action_changed = true;
       changed = true;

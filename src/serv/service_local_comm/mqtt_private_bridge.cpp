@@ -267,9 +267,10 @@ private:
 
   // ===== Kiosk 重连补发（协议 v1.3 §3.2.2/§4.5）=====
   // 缓存每个 task_id 的最新一帧完整快照（含 event_version 与 actions[]）。
-  // 注意：本工程 order_book 的 is_final 把 PRODUCED/UNLOCKED/DOOR_CLOSED 也置 true
-  // （见 order_book.cpp is_final_status），但协议 §3.2.2 明确要求补发"仍在取货展示中
-  // 的 PRODUCED 任务"，因此缓存淘汰只按业务 status 分类，不能直接用 is_final：
+  // 注意：order_book 已把 UNLOCKED/DOOR_CLOSED 改为非终态（is_final=false，柜体
+  // 动作以 PICKED_UP 为终态，见 order_book.cpp is_final_status），但协议 §3.2.2
+  // 明确要求补发"仍在取货展示中的 PRODUCED/UNLOCKED 任务"，因此缓存淘汰仍只按
+  // 业务 status 分类，不能直接用 is_final：
   //   kActive —— 仍有 QUEUED/EXECUTING 动作，未完成任务，不过期（仅容量保护）
   //   kPickup —— 全部动作处于 PRODUCED/UNLOCKED/DOOR_CLOSED/终态，即取货/柜门展示期，
   //              给一个较长 TTL（默认 15 分钟，覆盖取餐码展示窗口）

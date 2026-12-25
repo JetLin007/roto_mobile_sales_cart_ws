@@ -46,8 +46,9 @@ class IActionExecutor {
 // -----------------------------------------------------------------------------
 // 状态推进（与 TaskAction.ST_* / PeripheralResult.STATUS_* 数值一致）：
 //   咖啡 MAKE：  0ms→EXECUTING → make_ms→PRODUCED(success=qty)
-//   柜体 UNLOCK：0ms→EXECUTING → unlock_ms→UNLOCKED(success=qty)
-//                           → +close_ms→DOOR_CLOSED → +pickup_ms→PICKED_UP
+//   柜体 UNLOCK：0ms→EXECUTING → unlock_ms→UNLOCKED(success=0，货未取走)
+//                           → +close_ms→DOOR_CLOSED(success=0)
+//                           → +pickup_ms→PICKED_UP(success=qty，取货核验确认)
 // 失败注入：构造时指定 fail_action_ids，这些动作 0ms 即 FAILED(failed=qty)。
 // 所有时长可配，默认值偏小，便于单测快速推进。
 // =============================================================================

@@ -263,3 +263,71 @@ TEST(OrderBook, IdempotentDuplicateResultNoVersionBump) {
   EXPECT_FALSE(r.changed);
   EXPECT_EQ(book.find("t1")->event_version, v);
 }
+
+// ---- 同终态重复帧携带新的展示进度（如 RFID 先裁决、执行器迟到 100% 帧）时，
+//      必须判定为变化并递增版本，否则 Kiosk/云端会一直显示旧进度（“已取餐 60%”）----
+TEST(OrderBook, SameTerminalProgressRefreshBumpsVersion) {
+  OB book;
+  book.record_order(make_order("t1", "a1", 1), 1000);
+
+  PR stale = make_res("a1", PR::STATUS_PICKED_UP, 1, 0);
+  stale.progress = 60;
+  stale.stage = "unlocked";
+  auto r1 = book.apply_result("t1", stale);
+  EXPECT_TRUE(r1.changed);
+  const uint32_t v1 = book.find("t1")->event_version;
+  EXPECT_EQ(book.find("t1")->actions[0].progress, 60);
+
+  PR full = make_res("a1", PR::STATUS_PICKED_UP, 1, 0);
+  full.progress = 100;
+  full.stage = "picked_up";
+  auto r2 = book.apply_result("t1", full);
+  EXPECT_TRUE(r2.changed);
+  EXPECT_GT(book.find("t1")->event_version, v1);
+  const auto & a = book.find("t1")->actions[0];
+  EXPECT_EQ(a.progress, 100);
+  EXPECT_EQ(a.stage, "picked_up");
+  EXPECT_EQ(a.status, TA::ST_PICKED_UP);
+  EXPECT_TRUE(a.is_final);
+}
+
+// ---- 柜体动作：UNLOCKED/DOOR_CLOSED 非终态且 success 夹 0（协议 §2.2.12，ICE-01 事故回归）----
+TEST(OrderBook, CabinetUnlockNotFinalAndSuccessClamped) {
+  OB book;
+  robot_msgs::msg::OrderCommand c;
+  c.task_id = "t_cab";
+  c.order_id = "o_cab";
+  robot_msgs::msg::OrderAction a;
+  a.action_id = "a1";
+  a.action_type = robot_msgs::msg::OrderAction::ACTION_UNLOCK;
+  a.target = robot_msgs::msg::OrderAction::TARGET_ICE_CREAM_CABINET;
+  a.cabinet_id = "ICE-01";
+  a.params.qty = 1;
+  c.actions.push_back(a);
+  book.record_order(c, 1000);
+
+  book.apply_result("t_cab", make_res("a1", PR::STATUS_EXECUTING, 0, 0));
+  // 即使执行器/驱动误带 success=1，UNLOCKED 也必须夹 0 且不置终态
+  auto r1 = book.apply_result("t_cab", make_res("a1", PR::STATUS_UNLOCKED, 1, 0));
+  EXPECT_FALSE(r1.all_final);  // 货未取走，任务不得 DONE
+  const auto * act = &book.find("t_cab")->actions[0];
+  EXPECT_EQ(act->status, TA::ST_UNLOCKED);
+  EXPECT_EQ(act->success_qty, 0u);
+  EXPECT_FALSE(act->is_final);
+  EXPECT_EQ(act->pending_qty, 1u);
+
+  book.apply_result("t_cab", make_res("a1", PR::STATUS_DOOR_CLOSED, 1, 0));
+  act = &book.find("t_cab")->actions[0];
+  EXPECT_EQ(act->success_qty, 0u);
+  EXPECT_FALSE(act->is_final);
+  EXPECT_FALSE(book.is_task_final("t_cab"));
+
+  // 取货核验后 PICKED_UP 才是终态并带实际领取数量
+  auto r2 = book.apply_result("t_cab", make_res("a1", PR::STATUS_PICKED_UP, 1, 0));
+  EXPECT_TRUE(r2.all_final);
+  act = &book.find("t_cab")->actions[0];
+  EXPECT_EQ(act->status, TA::ST_PICKED_UP);
+  EXPECT_EQ(act->success_qty, 1u);
+  EXPECT_TRUE(act->is_final);
+  EXPECT_EQ(act->pending_qty, 0u);
+}

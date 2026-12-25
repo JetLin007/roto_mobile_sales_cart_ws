@@ -147,6 +147,9 @@ TEST(OrderBookRfid, FullAuthorizedPickupConfirmsPickedUp) {
   EXPECT_EQ(a->pending_qty, 0u);
   EXPECT_EQ(a->unknown_qty, 0u);
   EXPECT_TRUE(a->error_code.empty());
+  // 权威取货终裁即使在此前没有进度帧（初始 -1=null）时，也应收敛到 100%
+  EXPECT_EQ(a->progress, 100);
+  EXPECT_EQ(a->stage, "picked_up");
 }
 
 // ---- 2. 干净帧但少拿一件 → FAILED + PICKUP_UNVERIFIED，success=1/failed=1 ----
@@ -444,7 +447,10 @@ TEST(OrderBookRfid, GateHoldsOptimisticFinalUntilRfid) {
   ASSERT_TRUE(book.enable_rfid_gate("tg", {"a1"}));
 
   // 模拟执行器 300ms 的 UNLOCKED 回流（旧逻辑此处已 is_final=true success=1）
-  auto r1 = book.apply_result("tg", make_pr("a1", PR::STATUS_UNLOCKED, 1));
+  PR unlock_pr = make_pr("a1", PR::STATUS_UNLOCKED, 1);
+  unlock_pr.progress = 60;
+  unlock_pr.stage = "unlocked";
+  auto r1 = book.apply_result("tg", unlock_pr);
   EXPECT_FALSE(r1.all_final);
   const TA * a = find_action(book, "tg", "a1");
   ASSERT_NE(a, nullptr);
@@ -452,15 +458,21 @@ TEST(OrderBookRfid, GateHoldsOptimisticFinalUntilRfid) {
   EXPECT_FALSE(a->is_final);
   EXPECT_EQ(a->success_qty, 0u);
   EXPECT_EQ(a->pending_qty, 1u);
+  EXPECT_EQ(a->progress, 60);
+  EXPECT_EQ(a->stage, "unlocked");
 
   // 800ms DOOR_CLOSED 同样不得结算
-  book.apply_result("tg", make_pr("a1", PR::STATUS_DOOR_CLOSED, 1));
+  PR close_pr = make_pr("a1", PR::STATUS_DOOR_CLOSED, 1);
+  close_pr.progress = 80;
+  close_pr.stage = "door_closed";
+  book.apply_result("tg", close_pr);
   a = find_action(book, "tg", "a1");
   EXPECT_EQ(a->status, TA::ST_DOOR_CLOSED);
   EXPECT_FALSE(a->is_final);
   EXPECT_EQ(a->success_qty, 0u);
 
-  // RFID FINAL 全拿 → 权威结算 PICKED_UP
+  // RFID FINAL 全拿 → 权威结算 PICKED_UP；展示字段必须同步收敛到 100%/picked_up，
+  // 不得停留在 UNLOCKED 的 60%（Kiosk 时间线“已取餐 60%”事故回归）。
   RI inv = make_inv("tg", {"a1"}, "a1",
                     {"RFID_M_001"}, {}, {taken("RFID_M_001")}, RI::VR_MATCH);
   auto rr = book.apply_rfid_inventory(inv);
@@ -472,6 +484,17 @@ TEST(OrderBookRfid, GateHoldsOptimisticFinalUntilRfid) {
   EXPECT_TRUE(a->is_final);
   EXPECT_EQ(a->success_qty, 1u);
   EXPECT_EQ(a->pending_qty, 0u);
+  EXPECT_EQ(a->progress, 100);
+  EXPECT_EQ(a->stage, "picked_up");
+
+  // 执行器迟到的同态 PICKED_UP(100%) 帧：字段已一致，幂等不递增版本
+  const uint32_t v_after_rfid = rr.event_version;
+  PR pickup_pr = make_pr("a1", PR::STATUS_PICKED_UP, 1);
+  pickup_pr.progress = 100;
+  pickup_pr.stage = "picked_up";
+  auto r2 = book.apply_result("tg", pickup_pr);
+  EXPECT_FALSE(r2.changed);
+  EXPECT_EQ(book.find("tg")->event_version, v_after_rfid);
 }
 
 // ---- 17. FINAL 超时：未终结门控动作 → UNKNOWN/RFID_UNSTABLE + 告警，且幂等 ----
