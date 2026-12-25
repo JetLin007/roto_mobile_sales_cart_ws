@@ -93,6 +93,16 @@ public:
     // 导致下行 OFF 命令在断连窗口丢失、CLEARED 不上报。告警突发（7 条）需逐条
     // 间隔发送以避开 broker 速率限制；0 表示不限速（保持原行为）。
     this->declare_parameter("alarm_publish_interval_ms", 250);
+    // state/report 上云最小间隔（ms）。state_mgr 以 state_publish_hz=1Hz 发布
+    // /cloud/state 供本地 Kiosk 实时刷新；但上云无需 1Hz——万台规模下 1Hz/车会
+    // 产生 1 万 msg/s 与 8.6 亿条/天的落库压力。对“关键状态未变”的周期快照按此
+    // 间隔节流（默认 10s），system_state/急停/底盘故障码跳变仍立即上云；设 0 关闭
+    // 节流（退化为逐帧转发）。本地 /local/cart/status 走另一节点，仍保持 1Hz。
+    this->declare_parameter("cloud_state_min_interval_ms", 10000);
+    // MQTT keepalive（秒）：broker 在约 1.5 倍周期无报文后判定死连接并代发 LWT
+    // OFFLINE（协议 2.2.13）。15s → 约 22.5s 触发遗嘱，满足“掉线 30s 内必须发现”。
+    // 应用层 state/report 节流只降低业务消息频率，不影响此连接级掉线检测。
+    this->declare_parameter("mqtt_keep_alive_seconds", 15);
 
     std::string broker = get_parameter("cloud_broker").as_string();
     int port = static_cast<int>(get_parameter("cloud_port").as_int());
@@ -127,6 +137,10 @@ public:
     motion_qos_ = static_cast<int>(get_parameter("motion_qos").as_int());
     uplink_qos_ = static_cast<int>(get_parameter("cloud_uplink_qos").as_int());
     alarm_publish_interval_ms_ = static_cast<int>(get_parameter("alarm_publish_interval_ms").as_int());
+    state_upload_min_interval_ms_ =
+      static_cast<int>(get_parameter("cloud_state_min_interval_ms").as_int());
+    mqtt_keep_alive_s_ =
+      static_cast<int>(get_parameter("mqtt_keep_alive_seconds").as_int());
 
     // ===== ROS 侧：先建好所有发布/订阅，避免 MQTT 回调早于发布者创建而空指针 =====
     // OTA 下行（保持不变）
@@ -206,7 +220,7 @@ public:
     mqtt::connect_options opts;
     if (!username.empty()) opts.set_user_name(username);
     if (!password.empty()) opts.set_password(password);
-    opts.set_keep_alive_interval(60);
+    opts.set_keep_alive_interval(std::max(1, mqtt_keep_alive_s_));
     opts.set_clean_session(true);
     opts.set_automatic_reconnect(false);
 
@@ -297,8 +311,11 @@ public:
     std::thread([connect_and_subscribe]() { connect_and_subscribe(); }).detach();
 
     RCLCPP_INFO(this->get_logger(),
-                "comm_mqtt_cloud started (v1.3 aligned), report interval: %dms, uplink_qos=%d, alarm_interval=%dms",
-                interval, uplink_qos_, alarm_publish_interval_ms_);
+                "comm_mqtt_cloud started (v1.3 aligned), report interval: %dms, uplink_qos=%d, "
+                "alarm_interval=%dms, state_upload_min=%dms, mqtt_keepalive=%ds (LWT ~%ds)",
+                interval, uplink_qos_, alarm_publish_interval_ms_,
+                state_upload_min_interval_ms_, mqtt_keep_alive_s_,
+                (mqtt_keep_alive_s_ * 3) / 2);
 
     // 告警限速发送线程：把突发的多条 alarm/notify 逐条间隔发出，避开 broker 突发断连
     alarm_sender_thread_ = std::thread(&MqttCloudBridge::alarm_sender_loop, this);
@@ -541,10 +558,41 @@ private:
   // /cloud/state：service_state_mgr（Phase 2）的权威状态上报；收到后标记接管，
   // 本桥停止本地拼装 state/report，避免双源冲突。
   void cloud_state_callback(const robot_msgs::msg::CartState::SharedPtr msg) {
+    bool upload_now = false;
     {
       std::lock_guard<std::mutex> lk(state_mutex_);
+      // 无论是否节流都刷新接管时间戳：periodic_report 的“双源让位”据此判断，
+      // 不能因为云端转发被节流就退回本地拼装，否则会出现双源 state/report。
       last_cloud_state_stamp_ = this->now();
+
+      // 关键安全/运营跳变立即上云（不受周期节流限制）：整车状态、急停、底盘故障码。
+      // 注意不能对全字段做变化检测——GPS/BMS 每秒微变会使节流失效。
+      const bool key_changed =
+        !has_last_uploaded_state_key_ ||
+        last_uploaded_system_state_ != msg->system_state ||
+        last_uploaded_estop_ != msg->chassis.estop ||
+        last_uploaded_fault_code_ != msg->chassis.fault_code;
+
+      const rclcpp::Time now = this->now();
+      const bool interval_elapsed =
+        state_upload_min_interval_ms_ <= 0 ||
+        !has_last_cloud_upload_stamp_ ||
+        (now - last_cloud_upload_stamp_).seconds() * 1000.0 >=
+          static_cast<double>(state_upload_min_interval_ms_);
+
+      upload_now = key_changed || interval_elapsed;
+      if (upload_now) {
+        has_last_cloud_upload_stamp_ = true;
+        last_cloud_upload_stamp_ = now;
+        has_last_uploaded_state_key_ = true;
+        last_uploaded_system_state_ = msg->system_state;
+        last_uploaded_estop_ = msg->chassis.estop;
+        last_uploaded_fault_code_ = msg->chassis.fault_code;
+      }
     }
+    // 被节流的帧仅跳过“上云转发”；本地 Kiosk 的 /local/cart/status 由 state_mgr
+    // 经另一话题/节点按原 1Hz 发布，车内屏实时性不受影响。
+    if (!upload_now) return;
     publish_mqtt(state_report_topic_, service_cloud_comm::core::encode_cart_state(*msg), uplink_qos_);
   }
 
@@ -646,6 +694,15 @@ private:
   std::string device_id_;
   std::string mqtt_client_id_;  // 实际 MQTT 连接用的 client_id（默认 device_id+"-bridge"），避免与云端模拟器冲突
   int report_interval_ms_{5000};
+  int state_upload_min_interval_ms_{10000};  // /cloud/state 上云节流间隔，0=不节流
+  int mqtt_keep_alive_s_{15};               // MQTT keepalive，LWT 约 1.5× 后触发
+  // /cloud/state 上云节流记账（仅在 cloud_state_callback 内、state_mutex_ 下访问）
+  bool has_last_cloud_upload_stamp_{false};
+  rclcpp::Time last_cloud_upload_stamp_;
+  bool has_last_uploaded_state_key_{false};
+  uint8_t last_uploaded_system_state_{0};
+  bool last_uploaded_estop_{false};
+  uint32_t last_uploaded_fault_code_{0};  // ChassisHealth.fault_code：uint32，0=无故障
   int downlink_qos_{1};
   int motion_qos_{0};
   int uplink_qos_{1};

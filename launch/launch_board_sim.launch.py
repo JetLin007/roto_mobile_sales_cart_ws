@@ -84,6 +84,11 @@ bridge_default = {
     'cloud_uplink_qos': int(os.environ.get('CLOUD_MQTT_UPLINK_QOS', '0')),
     'cloud_downlink_qos': int(os.environ.get('CLOUD_MQTT_DOWNLINK_QOS', '1')),
     'alarm_publish_interval_ms': 250,
+    # state/report 上云节流：state_mgr 本地仍 1Hz 刷新 Kiosk，但上云默认 10s 一条，
+    # 关键状态（system_state/急停/故障码）跳变立即发；0=逐帧转发。
+    'cloud_state_min_interval_ms': int(os.environ.get('CLOUD_STATE_MIN_INTERVAL_MS', '10000')),
+    # MQTT keepalive 秒；broker 约 1.5× 后发 LWT OFFLINE（15→约22.5s，满足30s掉线发现）。
+    'mqtt_keep_alive_seconds': int(os.environ.get('MQTT_KEEP_ALIVE_SECONDS', '15')),
 }
 
 if CLOUD_TOPIC_PREFIX:
