@@ -29,9 +29,8 @@
 #Rebuild (sim 模式 — 与当前运行的 roto-builder-sim 容器配置一致)
 # 镜像 tag 用 rfid-phase2（工作区根 Dockerfile 两阶段构建产物）；容器名 roto-builder-sim；
 # restart=no（sim 联调临时容器，不随 Docker 自启）；注入 simfix client_id，避免与实车/
-# 旧版实例在云端 broker 用同一 client_id 互踢；追加 source /ws/.fix_overlay，让工作区
-# overlay 中增量编译的修复版 app_order_task/robot_msgs 优先于镜像内 /opt/roto_ws/install；
-# launch 直接用 /ws 工作区内的 launch_board_sim.launch.py（改 launch 参数无需重编镜像）。
+# 旧版实例在云端 broker 用同一 client_id 互踢；launch 直接用 /ws 工作区内的
+# launch_board_sim.launch.py（改 launch 参数无需重编镜像）。
 cd /data/workspace/roto_mobile_sales_cart_ws
 mkdir -p /data/workspace/roto_mobile_sales_cart_ws/data/voice
 mkdir -p /data/workspace/roto_mobile_sales_cart_ws/data/roto
@@ -41,6 +40,10 @@ docker rm roto-builder-sim >/dev/null 2>&1 || true
 docker run -d --name roto-builder-sim --network host --privileged \
   --restart=no \
   --env-file /etc/roto/mqtt-auth.env \
+  -e CLOUD_MQTT_HOST=192.168.0.80 \
+  -e CLOUD_MQTT_PORT=1885 \
+  -e CLOUD_MQTT_USERNAME= \
+  -e CLOUD_MQTT_PASSWORD= \
   -e CLOUD_MQTT_CLIENT_ID=MC-TEST-001-simfix \
   -v /dev:/dev \
   -v /data/workspace/roto_mobile_sales_cart_ws:/ws \
@@ -49,7 +52,7 @@ docker run -d --name roto-builder-sim --network host --privileged \
   -v /data/workspace/roto_mobile_sales_cart_ws/data/roto:/var/lib/roto \
   -v /etc/localtime:/etc/localtime:ro \
   roto-builder-fixed:rfid-phase2 \
-  bash -c "source /opt/ros/humble/setup.bash && source /opt/roto_ws/install/setup.bash && source /ws/.fix_overlay/setup.bash && ros2 launch /ws/launch/launch_board_sim.launch.py"
+  bash -c "source /opt/ros/humble/setup.bash && source /opt/roto_ws/install/setup.bash && ros2 launch /ws/launch/launch_board_sim.launch.py"
 # 默认启动 launch_board_sim（全模拟模式，不接外设，用于云端联调）。
 # 接真实硬件时改回镜像默认 CMD：去掉末尾 bash -c 覆盖段，即恢复 launch_board.launch.py。
 # -v /dev:/dev: 把宿主 /dev 整个 bind 进容器，让 udev 符号链接
