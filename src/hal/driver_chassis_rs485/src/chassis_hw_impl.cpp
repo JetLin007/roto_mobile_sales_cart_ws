@@ -161,6 +161,25 @@ class ChassisDriverHw : public ChassisDriverBase {
     // 无独立硬件急停寄存器：estop 由 controller 看门狗/模式机决定，这里置 false
     fb.estop = false;
     fb.fault_code = 0;
+
+    // 固件版本寄存器 0x0008/0x0009（后加特性）：单独查询，失败不影响在线判定
+    // （旧固件无此寄存器会返回 Modbus 异常 0x02，保持版本 0=未知）。
+    // 已知版本时 1Hz 刷新；未知时 10s 重试一次，降低旧固件的异常日志噪音。
+    const int64_t t_mono = now_ms_mono();
+    const int64_t ver_poll_interval_ms = (fw_ver_majmin_ != 0) ? 1000 : 10000;
+    if (last_ver_poll_ms_ == 0 ||
+        (t_mono - last_ver_poll_ms_) >= ver_poll_interval_ms) {
+      last_ver_poll_ms_ = t_mono;
+      ModbusResponse vresp;
+      if (transaction(build_read_holding(slave_, reg::FW_VERSION_MAJMIN, 2),
+                      FC_READ_HOLDING, vresp) &&
+          vresp.registers.size() >= 2) {
+        fw_ver_majmin_ = vresp.registers[0];
+        fw_ver_patch_ = vresp.registers[1];
+      }
+    }
+    fb.fw_version_majmin = fw_ver_majmin_;
+    fb.fw_version_patch = fw_ver_patch_;
     return true;
   }
 
@@ -383,6 +402,10 @@ class ChassisDriverHw : public ChassisDriverBase {
 
   int fd_ = -1;  // 串口文件描述符
   int64_t last_err_log_ms_ = 0;  // 串口错误日志限流时间戳
+  // 固件版本缓存（reg 0x0008/0x0009，1Hz 查询）
+  uint16_t fw_ver_majmin_ = 0;
+  uint16_t fw_ver_patch_ = 0;
+  int64_t last_ver_poll_ms_ = 0;
 };
 
 }  // namespace driver_chassis_rs485

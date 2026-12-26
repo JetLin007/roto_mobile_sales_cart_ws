@@ -21,6 +21,8 @@ constexpr uint16_t ACTUAL_ANGULAR  = 0x0004;  // R    实际角速度   ×100 ra
 constexpr uint16_t LEFT_STATUS     = 0x0005;  // R    左电机状态字 CiA402
 constexpr uint16_t RIGHT_STATUS    = 0x0006;  // R    右电机状态字 CiA402
 constexpr uint16_t BRAKE_TEST      = 0x0007;  // R/W  抱闸测试     0=锁 1=释放 2=自动（仅大研固件）
+constexpr uint16_t FW_VERSION_MAJMIN = 0x0008;  // R  固件版本 (主<<8)|次，如 0x0100 = v1.0.x
+constexpr uint16_t FW_VERSION_PATCH  = 0x0009;  // R  固件修订号，如 0x0000
 
 }  // namespace reg
 

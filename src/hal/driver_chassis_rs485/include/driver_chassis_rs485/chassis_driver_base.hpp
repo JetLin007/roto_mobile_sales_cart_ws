@@ -47,6 +47,8 @@ struct ChassisFeedback {
   bool comm_ok = true;          // 本次读是否成功（总线层面）
   bool estop = false;           // 硬件急停状态（若固件有反映）
   uint32_t fault_code = 0;      // 硬件故障码（0=无）
+  uint16_t fw_version_majmin = 0;  // reg 0x0008：(主<<8)|次；0=未知（旧固件/离线）
+  uint16_t fw_version_patch = 0;   // reg 0x0009：修订号
 };
 
 class ChassisDriverBase : public rclcpp::Node {
@@ -114,6 +116,7 @@ class ChassisDriverBase : public rclcpp::Node {
   int64_t last_estop_sent_ms_ = -1;
   float odometry_m_ = 0.0f;
   uint64_t msg_seq_ = 0;
+  std::string last_fw_version_;  // 固件版本变化时打一次日志
 
   // IO（本期 /chassis/io_cmd 为空实现，仅记录不转发硬件）
   std::mutex io_mutex_;

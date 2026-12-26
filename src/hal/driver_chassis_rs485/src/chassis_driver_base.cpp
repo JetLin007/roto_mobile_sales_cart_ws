@@ -5,6 +5,7 @@
 #include "driver_chassis_rs485/chassis_driver_base.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include <utility>
 
@@ -291,6 +292,20 @@ void ChassisDriverBase::publish_status(const ChassisFeedback &fb, int64_t now) {
   m.fault_code = fb.fault_code ? fb.fault_code : controller_->fault_code();
   m.estop = controller_->estop_latched() || fb.estop;
   m.online = controller_->online(now);
+  if (fb.fw_version_majmin != 0) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "v%u.%u.%u",
+                  (fb.fw_version_majmin >> 8) & 0xFF,
+                  fb.fw_version_majmin & 0xFF, fb.fw_version_patch);
+    m.firmware_version = buf;
+  }
+  if (m.firmware_version != last_fw_version_) {
+    last_fw_version_ = m.firmware_version;
+    if (!m.firmware_version.empty()) {
+      RCLCPP_INFO(this->get_logger(), "chassis firmware version: %s",
+                  m.firmware_version.c_str());
+    }
+  }
   pub_status_->publish(m);
 }
 
