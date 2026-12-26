@@ -1,0 +1,9 @@
+# /chassis/ota/flash：底盘固件 YMODEM 烧录
+# 由 service_ota_app 在固件下载 + sha256 校验完成后调用（架构 v1.2 §4.4）。
+# 服务调用会阻塞数分钟（视固件大小与波特率），调用方需用长超时 + 后台线程。
+string firmware_path      # 已校验的 .bin 固件绝对路径（容器内路径）
+uint32 baudrate           # 烧录波特率（115200，与底盘正常轮询同速）
+---
+bool accepted
+string error_code         # 拒绝时的机器可读码（E_STATE/E_IO/E_YMODEM）
+string message            # 人类可读说明

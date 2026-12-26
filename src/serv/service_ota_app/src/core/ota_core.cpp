@@ -62,6 +62,25 @@ bool OtaCore::run(const OtaRequest & req) {
   }
   emit(p, Stage::kInstalling, 75, Result::kNone, "verify done, handing off");
 
+  // --- 3.5. CHASSIS 目标：不走 docker 握手，调委托让底盘驱动 YMODEM 烧录 ---
+  if (req.target_module == TargetModule::kChassis) {
+    if (!opts_.chassis_installer) {
+      emit(p, Stage::kInstalling, 75, Result::kFailed,
+           "chassis installer not configured");
+      return false;
+    }
+    emit(p, Stage::kInstalling, 80, Result::kNone, "chassis ymodem flashing");
+    if (!opts_.chassis_installer(local_path, err)) {
+      emit(p, Stage::kInstalling, 80, Result::kFailed,
+           "chassis flash failed: " + err);
+      return false;
+    }
+    // 底盘刷机不重启本容器：直接终态上报云端
+    emit(p, Stage::kFinished, 100, Result::kSuccess,
+         "chassis firmware updated");
+    return true;
+  }
+
   // --- 4. 握手：写 request.json 交给宿主 agent 做 docker load/切 tag/重启 ---
   if (!do_handoff(req, local_path, err)) {
     emit(p, Stage::kInstalling, 75, Result::kFailed, "handoff failed: " + err);

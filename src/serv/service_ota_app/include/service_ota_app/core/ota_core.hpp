@@ -39,6 +39,11 @@ public:
     int64_t connect_timeout_ms = 15000;  // curl 连接超时
     int64_t max_speed_bytes_sec = 0;     // 0 = 不限速
     bool allow_http = false;             // 仅调试用；生产必须 https
+    // CHASSIS 目标的安装委托：node 层注入（调底盘 /chassis/ota/flash 服务
+    // 完成 YMODEM 烧录）。core 只负责下载+校验后调用它，不感知 ROS。
+    // 入参：已校验固件绝对路径；返回 false 时填 err。
+    std::function<bool(const std::string &firmware_path, std::string &err)>
+        chassis_installer;
   };
 
   explicit OtaCore(Options opts);

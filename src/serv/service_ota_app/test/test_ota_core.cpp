@@ -292,6 +292,84 @@ TEST(OtaCoreRun, Sha256MismatchFails) {
 }
 
 // =============================================================================
+// 5.5 CHASSIS 目标：下载+校验后走 chassis_installer 委托（不经 request.json 握手）
+// =============================================================================
+TEST(OtaCoreRun, ChassisFlashViaInstaller) {
+  const std::string work_dir = kTestDir + "/work_chassis";
+  const std::string dl_dir   = kTestDir + "/cache_chassis";
+  fs::remove_all(work_dir);
+  fs::remove_all(dl_dir);
+  fs::create_directories(dl_dir);
+
+  const std::string src_file = dl_dir + "/stm32_fw.bin";
+  const std::string content = "fake stm32 firmware image";
+  { std::ofstream f(src_file, std::ios::binary); f << content; }
+  std::string expected_sha, err;
+  ASSERT_TRUE(Crypto::sha256_file(src_file, expected_sha, err));
+
+  OtaRequest req;
+  req.ota_task_id    = "unit-test-chassis";
+  req.target_module  = TargetModule::kChassis;
+  req.target_version = "1.1.5";
+  req.url            = "file://" + src_file;
+  req.sha256         = expected_sha;
+
+  OtaCore::Options opts{work_dir, dl_dir, ""};
+  std::string installer_path;
+  opts.chassis_installer = [&](const std::string &fw, std::string &) {
+    installer_path = fw;
+    return true;
+  };
+
+  OtaCore core(opts);
+  Result final_result = Result::kNone;
+  Stage final_stage = Stage::kDownloading;
+  core.on_progress = [&](const auto &p) {
+    final_result = p.result;
+    final_stage = p.stage;
+  };
+
+  EXPECT_TRUE(core.run(req));
+  EXPECT_EQ(installer_path, dl_dir + "/stm32_fw.bin");
+  EXPECT_EQ(final_stage, Stage::kFinished);
+  EXPECT_EQ(final_result, Result::kSuccess);
+  // 底盘 OTA 不写 docker 握手文件
+  EXPECT_FALSE(fs::exists(work_dir + "/request.json"));
+}
+
+TEST(OtaCoreRun, ChassisFlashInstallerFails) {
+  const std::string work_dir = kTestDir + "/work_chassis_bad";
+  const std::string dl_dir   = kTestDir + "/cache_chassis_bad";
+  fs::remove_all(work_dir);
+  fs::remove_all(dl_dir);
+  fs::create_directories(dl_dir);
+
+  const std::string src_file = dl_dir + "/stm32_fw.bin";
+  { std::ofstream f(src_file, std::ios::binary); f << "x"; }
+  std::string expected_sha, err;
+  ASSERT_TRUE(Crypto::sha256_file(src_file, expected_sha, err));
+
+  OtaRequest req;
+  req.ota_task_id    = "unit-test-chassis-bad";
+  req.target_module  = TargetModule::kChassis;
+  req.url            = "file://" + src_file;
+  req.sha256         = expected_sha;
+
+  OtaCore::Options opts{work_dir, dl_dir, ""};
+  opts.chassis_installer = [](const std::string &, std::string &e) {
+    e = "ymodem timeout";
+    return false;
+  };
+
+  OtaCore core(opts);
+  Result final_result = Result::kNone;
+  core.on_progress = [&](const auto &p) { final_result = p.result; };
+
+  EXPECT_FALSE(core.run(req));
+  EXPECT_EQ(final_result, Result::kFailed);
+}
+
+// =============================================================================
 // 6. read_result 解析宿主 agent 写回的 result.json
 // =============================================================================
 TEST(OtaCoreReadResult, Success) {

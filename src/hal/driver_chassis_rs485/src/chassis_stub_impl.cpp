@@ -56,6 +56,13 @@ class ChassisDriverStub : public ChassisDriverBase {
     return true;
   }
 
+  bool hw_flash_ota(const std::string & /*firmware_path*/,
+                    uint32_t /*baudrate*/, const FlashProgressFn & /*progress*/,
+                    std::string &err) override {
+    err = "stub has no serial; chassis OTA only on hw build";
+    return false;
+  }
+
  private:
   std::mutex mutex_;
   int16_t target_linear_ = 0;

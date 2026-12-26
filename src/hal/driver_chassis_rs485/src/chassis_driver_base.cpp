@@ -5,6 +5,7 @@
 #include "driver_chassis_rs485/chassis_driver_base.hpp"
 
 #include <chrono>
+#include <thread>
 #include <utility>
 
 #include "driver_chassis_rs485/core/chassis_registers.hpp"
@@ -17,6 +18,7 @@ using robot_msgs::msg::ChassisStatus;
 using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::ChassisOtaEnter;
 using robot_msgs::srv::ChassisOtaExit;
+using robot_msgs::srv::ChassisOtaFlash;
 
 namespace driver_chassis_rs485 {
 
@@ -85,6 +87,10 @@ ChassisDriverBase::ChassisDriverBase(const std::string &node_name)
   srv_ota_exit_ = this->create_service<ChassisOtaExit>(
       "/chassis/ota/exit",
       std::bind(&ChassisDriverBase::on_ota_exit, this, std::placeholders::_1,
+                std::placeholders::_2));
+  srv_ota_flash_ = this->create_service<ChassisOtaFlash>(
+      "/chassis/ota/flash",
+      std::bind(&ChassisDriverBase::on_ota_flash, this, std::placeholders::_1,
                 std::placeholders::_2));
 
   // ---- 控制环 ----
@@ -155,11 +161,68 @@ void ChassisDriverBase::on_ota_exit(
               resp->message.c_str());
 }
 
+void ChassisDriverBase::on_ota_flash(
+    const std::shared_ptr<ChassisOtaFlash::Request> req,
+    const std::shared_ptr<ChassisOtaFlash::Response> resp) {
+  // 1. 进入 OTA 模式（停车、暂停运动派发）。若当前在 FAULT（底盘离线），
+  //    先 force 复位再进 OTA——离线板恰恰是最需要刷机的场景。
+  std::string err;
+  if (!controller_->enter_ota(now_ms(), err)) {
+    std::string ignored;
+    controller_->exit_ota(true, now_ms(), ignored);
+    if (!controller_->enter_ota(now_ms(), err)) {
+      resp->accepted = false;
+      resp->error_code = "E_STATE";
+      resp->message = err;
+      return;
+    }
+  }
+  hw_write_estop();  // 烧录前再发一次急停，确保电机断电
+
+  // 2. YMODEM 传输（阻塞数分钟，独占总线；控制环见 ota_busy_ 跳过串口）
+  ota_busy_ = true;
+  // 阻塞期间单线程 executor 不会跑控制环；起后台心跳线程持续发 /chassis/mode，
+  // 避免 state_mgr 因 chassis 心跳 >1500ms 超时把整车降级 FAULT。
+  std::atomic<bool> hb_stop{false};
+  std::thread hb([this, &hb_stop]() {
+    while (!hb_stop.load()) {
+      publish_mode(now_ms());
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  });
+  const bool ok = hw_flash_ota(
+      req->firmware_path, req->baudrate,
+      [this](uint8_t pct) {
+        RCLCPP_INFO(this->get_logger(), "chassis ota transfer %u%%", pct);
+      },
+      err);
+  hb_stop = true;
+  hb.join();
+  ota_busy_ = false;
+
+  // 3. 退出 OTA 模式：成功回 NORMAL（看门狗重新接管）；失败 force 退出，
+  //    由控制环按离线判定自动标 FAULT，便于人工介入。
+  std::string ignored;
+  controller_->exit_ota(/*force=*/!ok, now_ms(), ignored);
+
+  resp->accepted = ok;
+  resp->error_code = ok ? std::string() : std::string("E_YMODEM");
+  resp->message = ok ? "chassis firmware flashed" : err;
+  RCLCPP_INFO(this->get_logger(), "/chassis/ota/flash accepted=%d: %s",
+              static_cast<int>(ok), resp->message.c_str());
+}
+
 // ---------------------------------------------------------------------------
 // 20ms 控制环
 // ---------------------------------------------------------------------------
 void ChassisDriverBase::control_loop() {
   const int64_t now = now_ms();
+
+  // OTA 烧录期间：YMODEM 独占串口，控制环只发状态、不碰硬件
+  if (ota_busy_.load()) {
+    publish_mode(now);
+    return;
+  }
 
   // 硬件懒打开（失败每周期重试）
   if (!hw_opened_) {

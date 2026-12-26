@@ -27,7 +27,9 @@
 #include <poll.h>
 #include <string>
 #include <algorithm>
+#include <chrono>
 #include <termios.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -36,6 +38,7 @@
 
 #include "driver_chassis_rs485/core/chassis_registers.hpp"
 #include "driver_chassis_rs485/core/modbus_rtu.hpp"
+#include "driver_chassis_rs485/core/ymodem_sender.hpp"
 
 namespace driver_chassis_rs485 {
 
@@ -159,6 +162,79 @@ class ChassisDriverHw : public ChassisDriverBase {
     fb.estop = false;
     fb.fault_code = 0;
     return true;
+  }
+
+  // 底盘固件 OTA：对齐 scripts/test_ota.py 实测流程——
+  //   1. 发 Modbus 触发帧 01 41 00 00 00 00 + CRC16，MCU 切到 bootloader YMODEM 模式；
+  //   2. 等 1s 让 MCU 完成模式切换并开始发 'C'；
+  //   3. 在同一 RS485 fd 上跑 YMODEM 发送（128B 包，CRC-CCITT）。
+  // RS485 自动方向电路在长突发时会提前释放总线，写必须拆 8B 小块 + 2ms 间隔。
+  bool hw_flash_ota(const std::string &firmware_path, uint32_t baudrate,
+                    const FlashProgressFn &progress,
+                    std::string &err) override {
+    if (fd_ < 0 && !hw_open()) {
+      err = "serial not open";
+      return false;
+    }
+    if (baudrate != baudrate_) {
+      RCLCPP_WARN(this->get_logger(),
+                  "ota baudrate %u != current %u, flashing at current baud",
+                  baudrate, baudrate_);
+    }
+    tcflush(fd_, TCIOFLUSH);
+
+    // 1. 触发帧（从站 0x01，功能码 0x41，全 0 数据区 + Modbus CRC16 小端）
+    const std::vector<uint8_t> payload = {0x01, 0x41, 0x00, 0x00, 0x00, 0x00};
+    const uint16_t crc = crc16_modbus(payload.data(), payload.size());
+    std::vector<uint8_t> frame = payload;
+    frame.push_back(static_cast<uint8_t>(crc & 0xFF));
+    frame.push_back(static_cast<uint8_t>(crc >> 8));
+    {
+      std::string hx;
+      char tmp[4];
+      for (uint8_t b : frame) {
+        std::snprintf(tmp, sizeof(tmp), "%02X ", b);
+        hx += tmp;
+      }
+      RCLCPP_INFO(this->get_logger(), "sending OTA trigger: %s", hx.c_str());
+    }
+    if (!write_all(frame)) {
+      err = "trigger write failed";
+      return false;
+    }
+    tcdrain(fd_);
+
+    // 2. 不再 sleep + tcflush：MCU 进 bootloader 后可能立刻发 'C'，
+    //    tcflush(TCIOFLUSH) 会把它冲掉（PC 版 test_ota.py 不做 flush，
+    //    接收缓冲里的 'C' 会保留）。直接进 YMODEM 由 wait_for_byte 轮询。
+
+    // 3. YMODEM 通道：读=poll 阻塞读；写=8B 分块逐包 flush + 2ms
+    YmodemSender::WriteFn wf = [this](const uint8_t *data, std::size_t len) {
+      for (std::size_t i = 0; i < len; i += 8) {
+        const std::size_t chunk = std::min(static_cast<std::size_t>(8), len - i);
+        if (!write_all(std::vector<uint8_t>(data + i, data + i + chunk)))
+          return false;
+        tcdrain(fd_);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return true;
+    };
+    YmodemSender::ReadFn rf = [this](uint8_t *buf, std::size_t max_len,
+                                     int timeout_ms) -> int {
+      struct pollfd pfd{fd_, POLLIN, 0};
+      if (poll(&pfd, 1, timeout_ms) <= 0) return 0;
+      const ssize_t n = ::read(fd_, buf, max_len);
+      return n > 0 ? static_cast<int>(n) : 0;
+    };
+
+    YmodemSender sender;
+    return sender.send_file(firmware_path, "firmware.bin", wf, rf,
+                            [&](std::size_t sent, std::size_t total) {
+                              if (progress && total > 0) {
+                                progress(static_cast<uint8_t>(sent * 100 / total));
+                              }
+                            },
+                            err);
   }
 
  private:

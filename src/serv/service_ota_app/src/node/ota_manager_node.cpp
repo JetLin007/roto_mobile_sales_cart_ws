@@ -10,6 +10,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "robot_msgs/msg/ota_command.hpp"
 #include "robot_msgs/msg/ota_status.hpp"
+#include "robot_msgs/srv/chassis_ota_flash.hpp"
 
 #include "service_ota_app/core/ota_core.hpp"
 
@@ -40,6 +41,33 @@ public:
     opts.download_dir        = this->get_parameter("download_dir").as_string();
     opts.ed25519_pubkey_pem  = this->get_parameter("ed25519_pubkey_pem").as_string();
     cart_id_                 = this->get_parameter("cart_id").as_string();
+
+    // CHASSIS 安装委托：在 OtaCore worker 线程内同步调底盘驱动的烧录服务。
+    // 底盘 YMODEM 传输按 128KB@115200 估约 1~3 分钟，给 10 分钟上限。
+    client_flash_ = this->create_client<robot_msgs::srv::ChassisOtaFlash>(
+        "/chassis/ota/flash");
+    opts.chassis_installer =
+        [this](const std::string &firmware_path, std::string &err) -> bool {
+          if (!client_flash_->wait_for_service(std::chrono::seconds(10))) {
+            err = "/chassis/ota/flash service unavailable";
+            return false;
+          }
+          auto req = std::make_shared<robot_msgs::srv::ChassisOtaFlash::Request>();
+          req->firmware_path = firmware_path;
+          req->baudrate = 115200;
+          auto fut = client_flash_->async_send_request(req);
+          if (fut.wait_for(std::chrono::minutes(10)) ==
+              std::future_status::timeout) {
+            err = "chassis flash timeout (10min)";
+            return false;
+          }
+          auto resp = fut.get();
+          if (!resp->accepted) {
+            err = resp->error_code + ": " + resp->message;
+            return false;
+          }
+          return true;
+        };
 
     core_ = std::make_unique<OtaCore>(std::move(opts));
     // core 进度回调 -> 发布 OtaStatus
@@ -157,6 +185,7 @@ private:
 
   std::unique_ptr<OtaCore> core_;
   std::unique_ptr<std::thread> worker_;
+  rclcpp::Client<robot_msgs::srv::ChassisOtaFlash>::SharedPtr client_flash_;
   std::atomic<bool> running_{false};
   std::string cart_id_;
   // publish_status 去重用的上一次已发布状态

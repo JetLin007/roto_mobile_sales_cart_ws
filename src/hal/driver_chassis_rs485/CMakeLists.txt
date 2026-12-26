@@ -25,6 +25,7 @@ add_library(chassis_driver_base_lib STATIC
   src/chassis_driver_base.cpp
   src/core/chassis_controller.cpp
   src/core/modbus_rtu.cpp
+  src/core/ymodem_sender.cpp
 )
 target_include_directories(chassis_driver_base_lib PUBLIC include)
 ament_target_dependencies(chassis_driver_base_lib rclcpp robot_msgs)
@@ -60,6 +61,13 @@ if(BUILD_TESTING)
     src/core/chassis_controller.cpp
   )
   target_include_directories(test_chassis_controller PRIVATE include)
+
+  # Step C：YMODEM 发送协议契约（fake 对端回环）
+  ament_add_gtest(test_ymodem_sender
+    test/test_ymodem_sender.cpp
+    src/core/ymodem_sender.cpp
+  )
+  target_include_directories(test_ymodem_sender PRIVATE include)
 endif()
 
 ament_package()
