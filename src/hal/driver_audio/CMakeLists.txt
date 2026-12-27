@@ -48,6 +48,15 @@ if(BUILD_TESTING)
     src/core/tts_rs485.cpp
   )
   target_include_directories(test_tts_rs485 PRIVATE include)
+
+  # VoiceStore：UPDATE 部分字段合并 + find_item 持久化契约
+  ament_add_gtest(test_voice_store
+    test/test_voice_store.cpp
+    src/core/voice_store.cpp
+  )
+  target_include_directories(test_voice_store PRIVATE include)
+  target_include_directories(test_voice_store PRIVATE ${SQLITE3_INCLUDE_DIRS})
+  target_link_libraries(test_voice_store ${SQLITE3_LIBRARIES})
 endif()
 
 ament_package()

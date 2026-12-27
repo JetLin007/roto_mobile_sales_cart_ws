@@ -1,6 +1,7 @@
 #ifndef DRIVER_AUDIO_CORE_VOICE_STORE_HPP_
 #define DRIVER_AUDIO_CORE_VOICE_STORE_HPP_
 
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -39,6 +40,26 @@ struct VoiceLibraryDevice {
   bool enabled = true;
 };
 
+// UPDATE 部分字段掩码：与 robot_msgs/msg/VoiceLibraryCommand.msg 的
+// ITEM_FIELD_* / DEVICE_FIELD_* 常量数值一致（bit=1 表示云端显式提供了该字段）
+namespace item_field {
+constexpr uint32_t kDeviceIndex = 1u << 0;
+constexpr uint32_t kScene       = 1u << 1;
+constexpr uint32_t kText        = 1u << 2;
+constexpr uint32_t kSpeaker     = 1u << 3;
+constexpr uint32_t kVolume      = 1u << 4;
+constexpr uint32_t kEnabled     = 1u << 5;
+constexpr uint32_t kSortOrder   = 1u << 6;
+}  // namespace item_field
+namespace device_field {
+constexpr uint32_t kName           = 1u << 0;
+constexpr uint32_t kDefaultSpeaker = 1u << 1;
+constexpr uint32_t kDefaultVolume  = 1u << 2;
+constexpr uint32_t kTimeout        = 1u << 3;
+constexpr uint32_t kInterMsgMs     = 1u << 4;
+constexpr uint32_t kEnabled        = 1u << 5;
+}  // namespace device_field
+
 // =============================================================================
 // VoiceStore — 语音库 SQLite 持久化（含旧库迁移）
 // -----------------------------------------------------------------------------
@@ -73,7 +94,13 @@ class VoiceStore {
   // 返回新分配的 id（失败返回 0）。device_index=0 表示主设备。
   int insert_item(const VoiceLibraryItem & item);
   bool update_item(const VoiceLibraryItem & item);  // item.id 必填
+  bool find_item(int id, VoiceLibraryItem & out) const;
   bool delete_item(int id);
+  // 局部更新合并：仅用 patch 中 fields_mask 指定的字段覆盖 base，其余保持原值。
+  // fields_mask == 0 表示旧调用方未提供掩码 → 退化为全量覆盖（返回 patch）。
+  static VoiceLibraryItem merge_item_update(const VoiceLibraryItem & base,
+                                            const VoiceLibraryItem & patch,
+                                            uint32_t fields_mask);
   // list_all / list_by_device / list_by_scene — 全量或按 device_index 过滤
   std::vector<VoiceLibraryItem> list_all_items() const;
   std::vector<VoiceLibraryItem> list_items_by_device(uint8_t device_index) const;
@@ -87,6 +114,11 @@ class VoiceStore {
   // ---------- Device-level ----------
   bool insert_device(const VoiceLibraryDevice & dev);  // device_index 必填
   bool update_device(const VoiceLibraryDevice & dev);   // device_index 必填
+  // 设备局部更新合并：port/baudrate 为硬件固定映射，永不从 patch 覆盖；
+  // fields_mask == 0 表示全量覆盖（patch 的 port/baudrate 仍保留 base 值）。
+  static VoiceLibraryDevice merge_device_update(const VoiceLibraryDevice & base,
+                                                const VoiceLibraryDevice & patch,
+                                                uint32_t fields_mask);
   // 删除设备：先删该设备所有 items（级联）再删设备行
   bool delete_device(uint8_t device_index);
   std::vector<VoiceLibraryDevice> list_all_devices() const;

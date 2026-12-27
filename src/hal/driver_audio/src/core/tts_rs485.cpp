@@ -75,6 +75,14 @@ std::vector<uint8_t> iconv_convert(const std::string & in,
   return result;
 }
 
+// 回复中是否包含 "OK"（模块收帧应答，通常 2 字节）
+bool has_ok_reply(const std::vector<uint8_t> & buf) {
+  for (size_t i = 0; i + 1 < buf.size(); ++i) {
+    if (buf[i] == 'O' && buf[i + 1] == 'K') return true;
+  }
+  return false;
+}
+
 // Python 风格 bytes repr：可打印 ASCII 原样，其余 \xHH（用于 dry-run 日志与金标准比对）
 std::string bytes_repr(const std::vector<uint8_t> & b) {
   std::string out = "b'";
@@ -121,9 +129,29 @@ std::vector<uint8_t> TtsRs485::build_frame(const std::string & text,
   return iconv_convert(frame, "GB2312", "UTF-8");
 }
 
+int64_t TtsRs485::estimate_speak_ms(const std::string & text) {
+  constexpr int64_t kBaseMs = 300;
+  constexpr int64_t kPerCjkMs = 280;
+  constexpr int64_t kPerAsciiMs = 150;
+  int64_t ms = kBaseMs;
+  for (size_t i = 0; i < text.size();) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    size_t len = 1;
+    if (c >= 0x80) {
+      if ((c >> 5) == 0x6) len = 2;
+      else if ((c >> 4) == 0xE) len = 3;
+      else len = 4;
+    }
+    ms += (len == 1) ? kPerAsciiMs : kPerCjkMs;
+    i += len;
+  }
+  return ms;
+}
+
 bool TtsRs485::open(const std::string & port, uint32_t baud,
                     double timeout_sec, bool dry_run) {
   close();
+  busy_until_ms_ = 0;
   port_ = port;
   baud_ = baud;
   timeout_sec_ = timeout_sec;
@@ -216,8 +244,13 @@ bool TtsRs485::speak(const std::string & text, int speaker, int volume,
   }
 
   try {
-    if (inter_msg_ms > 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(inter_msg_ms));
+    // 模块只在收帧后回 "OK"（实测 ~0.1s），不回报"播报完成"；播报期间写入新帧会打断
+    // 当前播报（长句被截断）。因此按上一条估算播报结束时刻 + inter_msg_ms 做节流。
+    const int64_t now0 = now_ms_mono();
+    int64_t wait_until = busy_until_ms_;
+    if (inter_msg_ms > 0) wait_until += inter_msg_ms;
+    if (wait_until > now0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(wait_until - now0));
     }
     tcflush(fd_, TCIOFLUSH);
     if (!write_all(frame)) {
@@ -226,12 +259,13 @@ bool TtsRs485::speak(const std::string & text, int speaker, int volume,
     }
     tcdrain(fd_);  // 确保帧完全发出后再读
 
-    // 等模块回复 "OK"（通常 2 字节），超时即放弃
+    // 等模块回复 "OK"（通常 2 字节），收到即结束等待；超时视为无应答
     std::vector<uint8_t> buf;
     buf.reserve(64);
     const int64_t deadline = now_ms_mono() +
                              static_cast<int64_t>(timeout_sec_ * 1000);
     while (true) {
+      if (has_ok_reply(buf)) break;
       const int remain = static_cast<int>(deadline - now_ms_mono());
       if (remain <= 0) break;
       struct pollfd pfd{fd_, POLLIN, 0};
@@ -241,7 +275,18 @@ bool TtsRs485::speak(const std::string & text, int speaker, int volume,
         if (n > 0) buf.insert(buf.end(), tmp, tmp + n);
       }
     }
-    log("TTS spoke text=" + text.substr(0, 24) + " resp=" + bytes_repr(buf));
+    const int64_t now1 = now_ms_mono();
+    if (has_ok_reply(buf)) {
+      // 模块已应答 → 按字数估算播报时长占位，防止下一条提前写入打断本条
+      const int64_t play_ms = estimate_speak_ms(text);
+      busy_until_ms_ = now1 + play_ms;
+      log("TTS spoke text=" + text.substr(0, 24) + " resp=" + bytes_repr(buf) +
+          " play_ms=" + std::to_string(play_ms));
+    } else {
+      // 无应答（模块未接/异常）→ 不占用播报时长，避免阻塞后续播报
+      busy_until_ms_ = now1;
+      log("TTS spoke text=" + text.substr(0, 24) + " resp=" + bytes_repr(buf));
+    }
     return true;
   } catch (const std::exception & e) {
     log(std::string("ERROR: TTS speak failed: ") + e.what());

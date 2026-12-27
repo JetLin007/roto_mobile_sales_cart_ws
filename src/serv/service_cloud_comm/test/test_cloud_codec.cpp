@@ -429,3 +429,53 @@ TEST(CloudCodecLocal, EncodeTimeSync) {
   EXPECT_FALSE(j.contains("t1"));
   EXPECT_FALSE(j.contains("t4"));
 }
+
+// ===========================================================================
+// cmd/voice_config：UPDATE / UPDATE_DEVICE 部分字段掩码
+// （云端 UI 只下发 {id, enabled} 时，未传字段必须不进掩码，避免车端清空）
+// ===========================================================================
+TEST(CloudCodecVoice, UpdateItemMaskOnlyContainsProvidedFields) {
+  using V = robot_msgs::msg::VoiceLibraryCommand;
+  robot_msgs::msg::VoiceLibraryCommand out;
+  std::string err;
+
+  // 典型场景：云端只切换 enabled
+  json j = json::parse(R"({"msg_id":"v1","timestamp":1,"action":"UPDATE",
+    "item":{"id":38,"enabled":false}})");
+  ASSERT_TRUE(decode_voice_library_command(j, kCart, out, err)) << err;
+  EXPECT_EQ(out.item.id, 38);
+  EXPECT_FALSE(out.item.enabled);
+  EXPECT_EQ(out.item_fields_mask, V::ITEM_FIELD_ENABLED);
+
+  // 全字段 UPDATE → 掩码齐全
+  json full = json::parse(R"({"msg_id":"v2","timestamp":1,"action":"UPDATE",
+    "item":{"id":31,"device_index":1,"scene":"pickup","text":"取餐","speaker":3,
+            "volume":7,"enabled":true,"sort_order":6}})");
+  ASSERT_TRUE(decode_voice_library_command(full, kCart, out, err)) << err;
+  EXPECT_EQ(out.item_fields_mask,
+            V::ITEM_FIELD_DEVICE_INDEX | V::ITEM_FIELD_SCENE | V::ITEM_FIELD_TEXT |
+            V::ITEM_FIELD_SPEAKER | V::ITEM_FIELD_VOLUME | V::ITEM_FIELD_ENABLED |
+            V::ITEM_FIELD_SORT_ORDER);
+}
+
+TEST(CloudCodecVoice, UpdateDeviceMaskOnlyContainsProvidedFields) {
+  using V = robot_msgs::msg::VoiceLibraryCommand;
+  robot_msgs::msg::VoiceLibraryCommand out;
+  std::string err;
+
+  json j = json::parse(R"({"msg_id":"v3","timestamp":1,"action":"UPDATE_DEVICE",
+    "device":{"device_index":0,"enabled":false}})");
+  ASSERT_TRUE(decode_voice_library_command(j, kCart, out, err)) << err;
+  EXPECT_EQ(out.device.device_index, 0);
+  EXPECT_FALSE(out.device.enabled);
+  EXPECT_EQ(out.device_fields_mask, V::DEVICE_FIELD_ENABLED);
+
+  json full = json::parse(R"({"msg_id":"v4","timestamp":1,"action":"UPDATE_DEVICE",
+    "device":{"device_index":0,"name":"语音模块1","default_speaker":3,
+              "default_volume":7,"timeout":2.0,"inter_msg_ms":300,"enabled":true}})");
+  ASSERT_TRUE(decode_voice_library_command(full, kCart, out, err)) << err;
+  EXPECT_EQ(out.device_fields_mask,
+            V::DEVICE_FIELD_NAME | V::DEVICE_FIELD_DEFAULT_SPEAKER |
+            V::DEVICE_FIELD_DEFAULT_VOLUME | V::DEVICE_FIELD_TIMEOUT |
+            V::DEVICE_FIELD_INTER_MSG_MS | V::DEVICE_FIELD_ENABLED);
+}

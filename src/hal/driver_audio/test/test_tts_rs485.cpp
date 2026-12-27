@@ -67,6 +67,19 @@ TEST(TtsRs485, BuildFrameSkipsInvalidMarkers) {
   EXPECT_EQ(f, expected) << "got: " << hex_str(f);
 }
 
+// 播报时长估算（用于节流，避免下一条提前写入打断当前播报）
+TEST(TtsRs485, EstimateSpeakDuration) {
+  // 空串 = base 300ms
+  EXPECT_EQ(TtsRs485::estimate_speak_ms(""), 300);
+  // ASCII：150ms/字
+  EXPECT_EQ(TtsRs485::estimate_speak_ms("OK"), 300 + 2 * 150);
+  // 中文：280ms/字（多字节 UTF-8 只计 1 次）
+  EXPECT_EQ(TtsRs485::estimate_speak_ms("欢迎光临"), 300 + 4 * 280);
+  // 长句 18 个全角字符（含全角逗号）→ 300 + 18*280 = 5340
+  EXPECT_EQ(TtsRs485::estimate_speak_ms("您的餐品已制作完成，请取餐，谢谢惠顾"),
+            300 + 18 * 280);
+}
+
 int main(int argc, char ** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

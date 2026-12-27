@@ -335,7 +335,7 @@ class DriverAudioNode : public rclcpp::Node {
     } else {
       int spk = msg.speaker ? msg.speaker : def_speaker;
       int vol = msg.volume ? msg.volume : def_volume;
-      tts->speak(msg.text, spk, vol, 0);
+      tts->speak(msg.text, spk, vol, inter_msg_ms);
     }
   }
 
@@ -397,15 +397,22 @@ class DriverAudioNode : public rclcpp::Node {
     }
 
     // ---- UPDATE ----
+    // 局部更新语义（云端 JSON 只带部分字段时，未传字段保持库中原值，避免被默认值清空）
     if (cmd.action == VoiceLibraryCommand::ACTION_UPDATE) {
       if (cmd.item.id <= 0) { err = "UPDATE: item.id required"; return false; }
-      uint8_t di = cmd.item.device_index ? cmd.item.device_index : 0;
+      core::VoiceLibraryItem existing;
+      if (!store->find_item(cmd.item.id, existing)) {
+        err = "UPDATE: id=" + std::to_string(cmd.item.id) + " not found"; return false;
+      }
+      auto it = core::VoiceStore::merge_item_update(
+          existing, from_ros_item(cmd.item), cmd.item_fields_mask);
+      // 合并后目标设备必须存在（未传 device_index 时沿用库中原值）
       core::VoiceLibraryDevice dev;
-      if (!store->find_device(di, dev)) { err = "UPDATE: device_index=" + std::to_string(di) + " not found"; return false; }
-      auto it = from_ros_item(cmd.item);
-      it.device_index = di;
+      if (!store->find_device(it.device_index, dev)) {
+        err = "UPDATE: device_index=" + std::to_string(it.device_index) + " not found"; return false;
+      }
       if (!store->update_item(it)) { err = "UPDATE: id=" + std::to_string(it.id) + " not found"; return false; }
-      RCLCPP_INFO(logger_, "voice UPDATE id=%d device=%u", it.id, di);
+      RCLCPP_INFO(logger_, "voice UPDATE id=%d device=%u", it.id, it.device_index);
       return true;
     }
 
@@ -458,8 +465,10 @@ class DriverAudioNode : public rclcpp::Node {
       if (!store->find_device(cmd.device.device_index, existing)) {
         err = "UPDATE_DEVICE: device_index=" + std::to_string(cmd.device.device_index) + " not found"; return false;
       }
-      auto d = from_ros_device(cmd.device);
+      auto d = core::VoiceStore::merge_device_update(
+          existing, from_ros_device(cmd.device), cmd.device_fields_mask);
       d.port = device_index_to_port(d.device_index);  // port 硬编码，不允许改
+      d.baudrate = 9600;                              // BY-E001 固定，云端不可改
       if (!store->update_device(d)) { err = "UPDATE_DEVICE: update failed"; return false; }
       RCLCPP_INFO(logger_, "device UPDATE index=%u", d.device_index);
       return true;

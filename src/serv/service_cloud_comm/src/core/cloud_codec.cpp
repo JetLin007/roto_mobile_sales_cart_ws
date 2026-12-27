@@ -538,60 +538,89 @@ bool decode_voice_library_command(const json & j, const std::string & cart_id,
   m.device_index = static_cast<uint8_t>(opt_i64(j, "device_index", 0));
 
   // ---- 解析 item（ADD/UPDATE/DELETE）----
-  auto parse_item = [](const json & p, std::string & e, Item & out2) -> bool {
+  // mask：记录 JSON 中显式提供的字段（UPDATE 部分更新用，避免未传字段被默认值清空）
+  auto parse_item = [](const json & p, std::string & e, Item & out2, uint32_t & mask) -> bool {
+    mask = 0;
     if (!p.is_object()) { e = "item not object"; return false; }
     auto it_id = p.find("id");
     if (it_id != p.end() && !it_id->is_null() && it_id->is_number_integer())
       out2.id = it_id->get<int>();
     auto di_it = p.find("device_index");
-    if (di_it != p.end() && !di_it->is_null() && di_it->is_number_integer())
+    if (di_it != p.end() && !di_it->is_null() && di_it->is_number_integer()) {
       out2.device_index = static_cast<uint8_t>(di_it->get<int64_t>());
+      mask |= V::ITEM_FIELD_DEVICE_INDEX;
+    }
     auto sc_it = p.find("scene");
-    if (sc_it != p.end() && !sc_it->is_null() && sc_it->is_string())
+    if (sc_it != p.end() && !sc_it->is_null() && sc_it->is_string()) {
       out2.scene = sc_it->get<std::string>();
+      mask |= V::ITEM_FIELD_SCENE;
+    }
     auto tx_it = p.find("text");
-    if (tx_it != p.end() && !tx_it->is_null() && tx_it->is_string())
+    if (tx_it != p.end() && !tx_it->is_null() && tx_it->is_string()) {
       out2.text = tx_it->get<std::string>();
+      mask |= V::ITEM_FIELD_TEXT;
+    }
     auto sp_it = p.find("speaker");
-    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer())
+    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer()) {
       out2.speaker = static_cast<int32_t>(sp_it->get<int64_t>());
+      mask |= V::ITEM_FIELD_SPEAKER;
+    }
     auto vo_it = p.find("volume");
-    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer())
+    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer()) {
       out2.volume = static_cast<uint8_t>(vo_it->get<int64_t>());
+      mask |= V::ITEM_FIELD_VOLUME;
+    }
     auto en_it = p.find("enabled");
-    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean())
+    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean()) {
       out2.enabled = en_it->get<bool>();
+      mask |= V::ITEM_FIELD_ENABLED;
+    }
     auto so_it = p.find("sort_order");
-    if (so_it != p.end() && !so_it->is_null() && so_it->is_number_integer())
+    if (so_it != p.end() && !so_it->is_null() && so_it->is_number_integer()) {
       out2.sort_order = static_cast<int32_t>(so_it->get<int64_t>());
+      mask |= V::ITEM_FIELD_SORT_ORDER;
+    }
     return true;
   };
 
   // ---- 解析 device（ADD_DEVICE/UPDATE_DEVICE/DELETE_DEVICE）----
-  auto parse_device = [](const json & p, std::string & e, Dev & out2) -> bool {
+  auto parse_device = [](const json & p, std::string & e, Dev & out2, uint32_t & mask) -> bool {
+    mask = 0;
     if (!p.is_object()) { e = "device not object"; return false; }
     auto di_it = p.find("device_index");
     if (di_it != p.end() && !di_it->is_null() && di_it->is_number_integer())
       out2.device_index = static_cast<uint8_t>(di_it->get<int64_t>());
     auto nm_it = p.find("name");
-    if (nm_it != p.end() && !nm_it->is_null() && nm_it->is_string())
+    if (nm_it != p.end() && !nm_it->is_null() && nm_it->is_string()) {
       out2.name = nm_it->get<std::string>();
+      mask |= V::DEVICE_FIELD_NAME;
+    }
     // port / baudrate 是硬件固定映射（port=device_index→cart_485_port(idx+2)，baudrate=9600），云端不可配置
     auto sp_it = p.find("default_speaker");
-    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer())
+    if (sp_it != p.end() && !sp_it->is_null() && sp_it->is_number_integer()) {
       out2.default_speaker = static_cast<int32_t>(sp_it->get<int64_t>());
+      mask |= V::DEVICE_FIELD_DEFAULT_SPEAKER;
+    }
     auto vo_it = p.find("default_volume");
-    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer())
+    if (vo_it != p.end() && !vo_it->is_null() && vo_it->is_number_integer()) {
       out2.default_volume = static_cast<uint8_t>(vo_it->get<int64_t>());
+      mask |= V::DEVICE_FIELD_DEFAULT_VOLUME;
+    }
     auto tm_it = p.find("timeout");
-    if (tm_it != p.end() && !tm_it->is_null() && tm_it->is_number())
+    if (tm_it != p.end() && !tm_it->is_null() && tm_it->is_number()) {
       out2.timeout = tm_it->get<float>();
+      mask |= V::DEVICE_FIELD_TIMEOUT;
+    }
     auto im_it = p.find("inter_msg_ms");
-    if (im_it != p.end() && !im_it->is_null() && im_it->is_number_integer())
+    if (im_it != p.end() && !im_it->is_null() && im_it->is_number_integer()) {
       out2.inter_msg_ms = static_cast<int32_t>(im_it->get<int64_t>());
+      mask |= V::DEVICE_FIELD_INTER_MSG_MS;
+    }
     auto en_it = p.find("enabled");
-    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean())
+    if (en_it != p.end() && !en_it->is_null() && en_it->is_boolean()) {
       out2.enabled = en_it->get<bool>();
+      mask |= V::DEVICE_FIELD_ENABLED;
+    }
     return true;
   };
 
@@ -599,19 +628,23 @@ bool decode_voice_library_command(const json & j, const std::string & cart_id,
   if (m.action == V::ACTION_ADD) {
     auto pit = j.find("item");
     if (pit == j.end() || pit->is_null()) { err = "ADD: missing item"; return false; }
-    Item it; if (!parse_item(*pit, err, it)) return false;
+    uint32_t mask = 0;
+    Item it; if (!parse_item(*pit, err, it, mask)) return false;
     if (it.scene.empty() || it.text.empty()) { err = "ADD: item.scene/text required"; return false; }
     out.item = it;
   } else if (m.action == V::ACTION_UPDATE) {
     auto pit = j.find("item");
     if (pit == j.end() || pit->is_null()) { err = "UPDATE: missing item"; return false; }
-    Item it; if (!parse_item(*pit, err, it)) return false;
+    uint32_t mask = 0;
+    Item it; if (!parse_item(*pit, err, it, mask)) return false;
     if (it.id <= 0) { err = "UPDATE: item.id required"; return false; }
     out.item = it;
+    out.item_fields_mask = mask;  // 部分字段掩码：driver_audio 只覆盖显式提供的字段
   } else if (m.action == V::ACTION_DELETE) {
     auto pit = j.find("item");
     if (pit == j.end() || pit->is_null()) { err = "DELETE: missing item"; return false; }
-    Item it; if (!parse_item(*pit, err, it)) return false;
+    uint32_t mask = 0;
+    Item it; if (!parse_item(*pit, err, it, mask)) return false;
     if (it.id <= 0) { err = "DELETE: item.id required"; return false; }
     out.item = it;
   } else if (m.action == V::ACTION_REPLACE) {
@@ -620,22 +653,27 @@ bool decode_voice_library_command(const json & j, const std::string & cart_id,
       err = "REPLACE: items[] required (even empty)"; return false;
     }
     for (const auto & e : *ait) {
-      Item it; if (!parse_item(e, err, it)) return false;
+      uint32_t mask = 0;
+      Item it; if (!parse_item(e, err, it, mask)) return false;
       out.items.push_back(std::move(it));
     }
   } else if (m.action == V::ACTION_ADD_DEVICE) {
     auto dit = j.find("device");
     if (dit == j.end() || dit->is_null()) { err = "ADD_DEVICE: missing device"; return false; }
-    Dev d; if (!parse_device(*dit, err, d)) return false;
+    uint32_t dmask = 0;
+    Dev d; if (!parse_device(*dit, err, d, dmask)) return false;
     out.device = d;
   } else if (m.action == V::ACTION_UPDATE_DEVICE) { auto dit = j.find("device");
     if (dit == j.end() || dit->is_null()) { err = "UPDATE_DEVICE: missing device"; return false; }
-    Dev d; if (!parse_device(*dit, err, d)) return false;
+    uint32_t dmask = 0;
+    Dev d; if (!parse_device(*dit, err, d, dmask)) return false;
     out.device = d;
+    out.device_fields_mask = dmask;
   } else if (m.action == V::ACTION_DELETE_DEVICE) {
     auto dit = j.find("device");
     if (dit == j.end() || dit->is_null()) { err = "DELETE_DEVICE: missing device"; return false; }
-    Dev d; if (!parse_device(*dit, err, d)) return false;
+    uint32_t dmask = 0;
+    Dev d; if (!parse_device(*dit, err, d, dmask)) return false;
     out.device = d;
   }
   // ACTION_QUERY 无额外字段，无需解析

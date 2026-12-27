@@ -220,6 +220,20 @@ bool VoiceStore::migrate_v1_to_v2_locked() {
 bool VoiceStore::ensure_schema_locked() {
   if (!db_) return false;
   bool ok = true;
+  // 全新库（无现成 voice.db）：迁移路径只建了 devices 表就提前返回，
+  // 此处补齐 voice_contents 建表，否则后续建索引失败导致 open() 返回 false
+  ok &= exec_sql(db_,
+      "CREATE TABLE IF NOT EXISTS voice_contents ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  scene TEXT NOT NULL,"
+      "  text TEXT NOT NULL,"
+      "  speaker INTEGER,"
+      "  volume INTEGER,"
+      "  enabled INTEGER NOT NULL DEFAULT 1,"
+      "  sort_order INTEGER NOT NULL DEFAULT 1,"
+      "  updated_at INTEGER NOT NULL,"
+      "  device_index INTEGER NOT NULL DEFAULT 0"
+      ");");
   // devices：迁移已创建；此处确保索引
   ok &= exec_sql(db_, "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_port ON devices(port);");
   ok &= exec_sql(db_,
@@ -321,6 +335,39 @@ int VoiceStore::insert_item(const VoiceLibraryItem & item) {
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return static_cast<int>(sqlite3_last_insert_rowid(db_));
+}
+
+bool VoiceStore::find_item(int id, VoiceLibraryItem & out) const {
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!db_ || id <= 0) return false;
+  sqlite3_stmt * stmt = nullptr;
+  const char * sql =
+      "SELECT id,device_index,scene,text,speaker,volume,enabled,sort_order,updated_at"
+      " FROM voice_contents WHERE id=? LIMIT 1;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int(stmt, 1, id);
+  bool found = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    out = read_item_row(stmt);
+    found = true;
+  }
+  sqlite3_finalize(stmt);
+  return found;
+}
+
+VoiceLibraryItem VoiceStore::merge_item_update(const VoiceLibraryItem & base,
+                                               const VoiceLibraryItem & patch,
+                                               uint32_t fields_mask) {
+  if (fields_mask == 0) return patch;  // 旧调用方未带掩码：保持全量覆盖语义
+  VoiceLibraryItem out = base;
+  if (fields_mask & item_field::kDeviceIndex) out.device_index = patch.device_index;
+  if (fields_mask & item_field::kScene)       out.scene = patch.scene;
+  if (fields_mask & item_field::kText)        out.text = patch.text;
+  if (fields_mask & item_field::kSpeaker)     out.speaker = patch.speaker;
+  if (fields_mask & item_field::kVolume)      out.volume = patch.volume;
+  if (fields_mask & item_field::kEnabled)     out.enabled = patch.enabled;
+  if (fields_mask & item_field::kSortOrder)   out.sort_order = patch.sort_order;
+  return out;
 }
 
 bool VoiceStore::update_item(const VoiceLibraryItem & item) {
@@ -458,6 +505,30 @@ bool VoiceStore::insert_device(const VoiceLibraryDevice & dev) {
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return sqlite3_changes(db_) > 0;
+}
+
+VoiceLibraryDevice VoiceStore::merge_device_update(const VoiceLibraryDevice & base,
+                                                   const VoiceLibraryDevice & patch,
+                                                   uint32_t fields_mask) {
+  VoiceLibraryDevice out = base;
+  out.device_index = base.device_index;  // PK 不可改
+  if (fields_mask == 0) {
+    // 全量覆盖兼容：除 port/baudrate（硬件固定映射）外全部取 patch
+    out.name = patch.name;
+    out.default_speaker = patch.default_speaker;
+    out.default_volume = patch.default_volume;
+    out.timeout = patch.timeout;
+    out.inter_msg_ms = patch.inter_msg_ms;
+    out.enabled = patch.enabled;
+    return out;
+  }
+  if (fields_mask & device_field::kName)           out.name = patch.name;
+  if (fields_mask & device_field::kDefaultSpeaker) out.default_speaker = patch.default_speaker;
+  if (fields_mask & device_field::kDefaultVolume)  out.default_volume = patch.default_volume;
+  if (fields_mask & device_field::kTimeout)        out.timeout = patch.timeout;
+  if (fields_mask & device_field::kInterMsgMs)     out.inter_msg_ms = patch.inter_msg_ms;
+  if (fields_mask & device_field::kEnabled)        out.enabled = patch.enabled;
+  return out;
 }
 
 bool VoiceStore::update_device(const VoiceLibraryDevice & dev) {

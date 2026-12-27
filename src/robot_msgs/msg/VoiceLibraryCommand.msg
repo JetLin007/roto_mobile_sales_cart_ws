@@ -21,6 +21,24 @@ string ACTION_ADD_DEVICE="ADD_DEVICE"
 string ACTION_UPDATE_DEVICE="UPDATE_DEVICE"
 string ACTION_DELETE_DEVICE="DELETE_DEVICE"
 
+# ---- UPDATE 部分字段掩码（bit=1 表示云端 JSON 显式提供该字段）----
+# 车载 driver_audio 只覆盖掩码包含的字段，未提供的字段保持库中原值，
+# 避免云端只改 enabled 时把 scene/text/device_index 等清空（局部更新按全量覆盖写库的缺陷）。
+uint32 ITEM_FIELD_DEVICE_INDEX=1
+uint32 ITEM_FIELD_SCENE=2
+uint32 ITEM_FIELD_TEXT=4
+uint32 ITEM_FIELD_SPEAKER=8
+uint32 ITEM_FIELD_VOLUME=16
+uint32 ITEM_FIELD_ENABLED=32
+uint32 ITEM_FIELD_SORT_ORDER=64
+
+uint32 DEVICE_FIELD_NAME=1
+uint32 DEVICE_FIELD_DEFAULT_SPEAKER=2
+uint32 DEVICE_FIELD_DEFAULT_VOLUME=4
+uint32 DEVICE_FIELD_TIMEOUT=8
+uint32 DEVICE_FIELD_INTER_MSG_MS=16
+uint32 DEVICE_FIELD_ENABLED=32
+
 ProtocolHeader header
 
 string action                       # 大写 ACTION_* 字符串
@@ -35,3 +53,8 @@ VoiceLibraryItem[] items            # REPLACE 时携带完整集（必填）
 VoiceLibraryDevice device           # 设备管理（ADD_DEVICE/UPDATE_DEVICE/DELETE_DEVICE）时携带
 
 string error_message                # 车端处理失败时填；成功为空
+
+# UPDATE / UPDATE_DEVICE 的部分字段掩码（由 bridge 解码 JSON 时按“字段存在”填；
+# 为 0 表示旧调用方未提供掩码，车端按全量覆盖兼容处理）
+uint32 item_fields_mask
+uint32 device_fields_mask
