@@ -37,6 +37,7 @@ struct RemoteKeys {
   bool door_b = false;
   bool door_c = false;
   bool door_d = false;
+  bool spare_1 = false;  // W2 bit3 备用1（驻车按钮）
   bool comm_ok = false;
   uint8_t heartbeat_raw = 0;  // 低 7 位心跳计数器（每 100ms 自加 1）
 };
@@ -66,6 +67,13 @@ struct RemoteControllerConfig {
 
 class RemoteController {
  public:
+  // 驻车按键事件（边沿触发）：备用1 → 驻车，START → 解除驻车
+  enum class ParkingCmd : uint8_t {
+    NONE = 0,
+    ENGAGE = 1,
+    RELEASE = 2,
+  };
+
   struct Decision {
     float linear_x = 0.0f;
     float angular_z = 0.0f;
@@ -74,6 +82,7 @@ class RemoteController {
     bool comm_ok = false;       // 本次通讯是否健康
     int gear = 1;
     bool gear_changed = false;  // 本周期是否换档（用于日志/状态广播）
+    ParkingCmd parking_cmd = ParkingCmd::NONE;  // 本周期驻车/解除驻车按键事件
     std::string reason;         // 停车/急停原因（空=正常行驶）
   };
 
@@ -93,6 +102,8 @@ class RemoteController {
   int gear_;
   bool prev_speed_up_ = false;
   bool prev_speed_down_ = false;
+  bool prev_spare_1_ = false;  // 备用1（驻车）边沿检测
+  bool prev_start_ = false;    // START（解除驻车）边沿检测
 
   // 健康追踪
   int64_t last_ok_ms_ = -1;            // 最近一次成功读取时间

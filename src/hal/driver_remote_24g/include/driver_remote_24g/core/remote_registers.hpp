@@ -14,8 +14,8 @@ namespace driver_remote_24g {
 //   PLC 地址 | Modbus 地址 | 内容
 //   ---------+-------------+--------------------------------
 //   40001    | 0x0000      | W1：按键 + 心跳 + 通讯状态
-//   40002    | 0x0001      | W2：B/C/D 门 + 备用
-//   40003    | 0x0002      | W3：START
+//   40002    | 0x0001      | W2：B/C/D 门 + 备用1/备用2
+//   40003    | 0x0002      | W3：START（复用为解除驻车）
 //
 // 备注：发射器信号丢失时所有功能 2.5s 后置零，comm_ok 位清零。
 // ============================================================================
@@ -45,9 +45,11 @@ constexpr uint16_t BIT_COMM_OK    = 1u << 7;  // 通讯状态：发射器正常=
 constexpr uint16_t BIT_DOOR_B = 1u << 0;
 constexpr uint16_t BIT_DOOR_C = 1u << 1;
 constexpr uint16_t BIT_DOOR_D = 1u << 2;
+constexpr uint16_t BIT_SPARE_1 = 1u << 3;  // 备用1（复用为驻车按钮）
+constexpr uint16_t BIT_SPARE_2 = 1u << 4;  // 备用2（未使用）
 
 // ---- W3 位掩码 ----
-constexpr uint16_t BIT_START = 1u << 1;
+constexpr uint16_t BIT_START = 1u << 1;    // START（复用为解除驻车）
 
 // Modbus RTU 默认从站地址与串口参数
 constexpr uint8_t  DEFAULT_SLAVE    = 0x05;

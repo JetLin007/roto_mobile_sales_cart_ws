@@ -37,6 +37,7 @@
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 #include "robot_msgs/srv/chassis_parking.hpp"
+#include "std_msgs/msg/bool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -135,6 +136,13 @@ class StateMgrNode : public rclcpp::Node {
     sub_remote_ = this->create_subscription<CmdVel>(
         remote_topic, 10,
         std::bind(&StateMgrNode::remote_callback, this, std::placeholders::_1));
+    // 2.4G 遥控驻车按键事件（Q1200 备用1=驻车 true / START=解除驻车 false）
+    this->declare_parameter("remote_parking_topic", "/remote/parking");
+    const std::string remote_parking_topic =
+        this->get_parameter("remote_parking_topic").as_string();
+    sub_remote_parking_ = this->create_subscription<std_msgs::msg::Bool>(
+        remote_parking_topic, 10,
+        std::bind(&StateMgrNode::remote_parking_callback, this, std::placeholders::_1));
 
     // ---- 服务 ----
     srv_get_ = this->create_service<StateGet>(
@@ -279,41 +287,59 @@ class StateMgrNode : public rclcpp::Node {
       if (engage) {
         publish_cmd_stop();  // 立即下发零速，配合底盘驻车联锁
       }
-      handle_parking_cmd(msg->header.msg_id, engage);
+      handle_parking_cmd(engage, /*send_ack=*/true, msg->header.msg_id, "CLOUD");
     }
     // SET_TEMPERATURE / FORCE_UNLOCK / STOP 由 app_order_task 消费并回 ACK。
   }
 
+  // 2.4G 遥控驻车按键（/remote/parking Bool）：true=驻车（备用1），false=解除驻车（START）。
+  // 与云端驻车走同一条底盘 /chassis/parking 链路，但不回云端 ACK。
+  void remote_parking_callback(const std_msgs::msg::Bool::SharedPtr msg) {
+    const bool engage = msg->data;
+    if (engage) {
+      publish_cmd_stop();  // 立即下发零速，配合底盘驻车联锁
+    }
+    handle_parking_cmd(engage, /*send_ack=*/false, "", "RC");
+  }
+
   // 调用底盘 /chassis/parking 执行驻车/解除驻车，并按结果回 cmd/device ACK。
   // 驻车联锁在底盘驱动内强制生效（驻车期间忽略一切速度指令），无需在此门禁运动帧。
-  void handle_parking_cmd(const std::string & ack_msg_id, bool engage) {
+  void handle_parking_cmd(bool engage, bool send_ack,
+                          const std::string & ack_msg_id,
+                          const std::string & source) {
     if (!srv_parking_client_->service_is_ready()) {
       RCLCPP_WARN(this->get_logger(),
-                  "PARKING %s rejected: /chassis/parking unavailable",
-                  engage ? "BRAKE" : "RELEASE");
-      publish_device_ack(ack_msg_id, CommandAck::ACK_FAILED,
-                         "chassis parking service unavailable");
+                  "%s PARKING %s rejected: /chassis/parking unavailable",
+                  source.c_str(), engage ? "BRAKE" : "RELEASE");
+      if (send_ack) {
+        publish_device_ack(ack_msg_id, CommandAck::ACK_FAILED,
+                           "chassis parking service unavailable");
+      }
       return;
     }
     auto req = std::make_shared<ChassisParking::Request>();
     req->enable = engage;
     srv_parking_client_->async_send_request(
         req,
-        [this, ack_msg_id, engage](
+        [this, ack_msg_id, engage, send_ack, source](
             rclcpp::Client<ChassisParking>::SharedFuture future) {
           auto resp = future.get();
           if (resp->accepted) {
-            RCLCPP_INFO(this->get_logger(), "PARKING %s OK: parked=%d (%s)",
-                        engage ? "BRAKE" : "RELEASE",
+            RCLCPP_INFO(this->get_logger(), "%s PARKING %s OK: parked=%d (%s)",
+                        source.c_str(), engage ? "BRAKE" : "RELEASE",
                         static_cast<int>(resp->parked), resp->message.c_str());
-            publish_device_ack(ack_msg_id, CommandAck::ACK_SUCCESS);
+            if (send_ack) {
+              publish_device_ack(ack_msg_id, CommandAck::ACK_SUCCESS);
+            }
           } else {
-            RCLCPP_WARN(this->get_logger(), "PARKING %s FAILED: %s (%s)",
-                        engage ? "BRAKE" : "RELEASE",
+            RCLCPP_WARN(this->get_logger(), "%s PARKING %s FAILED: %s (%s)",
+                        source.c_str(), engage ? "BRAKE" : "RELEASE",
                         resp->error_code.c_str(), resp->message.c_str());
-            publish_device_ack(
-                ack_msg_id, CommandAck::ACK_FAILED,
-                resp->error_code.empty() ? resp->message : resp->error_code);
+            if (send_ack) {
+              publish_device_ack(
+                  ack_msg_id, CommandAck::ACK_FAILED,
+                  resp->error_code.empty() ? resp->message : resp->error_code);
+            }
           }
         });
   }
@@ -626,6 +652,7 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_cmd_;
   rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
   rclcpp::Subscription<CmdVel>::SharedPtr sub_remote_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_remote_parking_;
   rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_vel_;
   rclcpp::Publisher<CommandAck>::SharedPtr pub_cloud_ack_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;

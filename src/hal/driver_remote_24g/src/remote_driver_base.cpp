@@ -24,6 +24,7 @@ RemoteDriverBase::RemoteDriverBase(const std::string &node_name)
   this->declare_parameter("comm_timeout_ms", 500);
   this->declare_parameter("hb_stall_ms", 1000);
   this->declare_parameter("output_topic", std::string("/remote/cmd"));
+  this->declare_parameter("parking_topic", std::string("/remote/parking"));
   this->declare_parameter("cart_id", std::string("cart-0000001"));
   this->declare_parameter("protocol_version", std::string("1.3"));
 
@@ -36,6 +37,7 @@ RemoteDriverBase::RemoteDriverBase(const std::string &node_name)
   comm_timeout_ms_ = this->get_parameter("comm_timeout_ms").as_int();
   hb_stall_ms_ = this->get_parameter("hb_stall_ms").as_int();
   output_topic_ = this->get_parameter("output_topic").as_string();
+  parking_topic_ = this->get_parameter("parking_topic").as_string();
   cart_id_ = this->get_parameter("cart_id").as_string();
   protocol_version_ = this->get_parameter("protocol_version").as_string();
 
@@ -50,6 +52,7 @@ RemoteDriverBase::RemoteDriverBase(const std::string &node_name)
   // ---- 发布器 ----
   const auto qos = rclcpp::QoS(10);
   pub_cmd_ = this->create_publisher<CmdVel>(output_topic_, qos);
+  pub_parking_ = this->create_publisher<std_msgs::msg::Bool>(parking_topic_, qos);
 
   // ---- 轮询定时器 ----
   poll_timer_ = this->create_wall_timer(
@@ -98,6 +101,16 @@ void RemoteDriverBase::poll_timer_cb() {
 
   const auto d = controller_->tick(now, keys, read_ok);
   publish_cmd(d, now);
+  // 驻车按键事件：备用1 → 驻车（true），START → 解除驻车（false）
+  if (d.parking_cmd != RemoteController::ParkingCmd::NONE) {
+    const bool engage = (d.parking_cmd == RemoteController::ParkingCmd::ENGAGE);
+    std_msgs::msg::Bool pm;
+    pm.data = engage;
+    pub_parking_->publish(pm);
+    RCLCPP_INFO(this->get_logger(), "遥控按键 %s → 发布驻车指令 %s",
+                engage ? "备用1(驻车)" : "START(解除驻车)",
+                engage ? "PARKING_BRAKE" : "PARKING_RELEASE");
+  }
 
   // ---- 状态变化日志（节流，避免每 20ms 刷屏）----
   if (d.estop_active && !last_enable_) {

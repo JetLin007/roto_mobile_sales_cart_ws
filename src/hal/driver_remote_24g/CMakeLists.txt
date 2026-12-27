@@ -11,6 +11,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(robot_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 include_directories(include)
 
@@ -26,17 +27,17 @@ add_library(remote_driver_base_lib STATIC
   src/core/modbus_rtu.cpp
 )
 target_include_directories(remote_driver_base_lib PUBLIC include)
-ament_target_dependencies(remote_driver_base_lib rclcpp robot_msgs)
+ament_target_dependencies(remote_driver_base_lib rclcpp robot_msgs std_msgs)
 
 # ---- stub 可执行（无真实硬件，跑通 ROS 发布链路）----
 add_executable(driver_remote_stub src/remote_stub_impl.cpp)
 target_link_libraries(driver_remote_stub remote_driver_base_lib)
-ament_target_dependencies(driver_remote_stub rclcpp robot_msgs)
+ament_target_dependencies(driver_remote_stub rclcpp robot_msgs std_msgs)
 
 # ---- hw 可执行（真实硬件：termios + Modbus RTU 主站）----
 add_executable(driver_remote_hw src/remote_hw_impl.cpp)
 target_link_libraries(driver_remote_hw remote_driver_base_lib)
-ament_target_dependencies(driver_remote_hw rclcpp robot_msgs)
+ament_target_dependencies(driver_remote_hw rclcpp robot_msgs std_msgs)
 
 install(TARGETS driver_remote_stub driver_remote_hw
   DESTINATION lib/${PROJECT_NAME}

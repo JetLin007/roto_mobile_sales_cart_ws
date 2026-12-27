@@ -26,6 +26,7 @@ RemoteKeys parse_keys(uint16_t w1, uint16_t w2, uint16_t w3) {
   k.door_b = (w2 & BIT_DOOR_B) != 0;
   k.door_c = (w2 & BIT_DOOR_C) != 0;
   k.door_d = (w2 & BIT_DOOR_D) != 0;
+  k.spare_1 = (w2 & BIT_SPARE_1) != 0;
 
   k.start = (w3 & BIT_START) != 0;
   return k;
@@ -48,6 +49,8 @@ void RemoteController::reset() {
   gear_ = clamp_gear(cfg_.default_gear);
   prev_speed_up_ = false;
   prev_speed_down_ = false;
+  prev_spare_1_ = false;
+  prev_start_ = false;
   last_ok_ms_ = -1;
   last_hb_raw_ = 0xFF;
   last_hb_change_ms_ = -1;
@@ -69,11 +72,23 @@ RemoteController::Decision RemoteController::tick(int64_t now_ms,
     }
   }
 
-  // 2) 急停跟随（仅通讯健康时可信；信号丢失时所有位清零，不会误触发）
+  // 2) 驻车按键边沿（仅通讯健康时有效）：备用1 → 驻车，START → 解除驻车
+  //    同帧同时按下时驻车优先（安全侧）。
+  if (d.comm_ok) {
+    if (keys.spare_1 && !prev_spare_1_) {
+      d.parking_cmd = ParkingCmd::ENGAGE;
+    } else if (keys.start && !prev_start_) {
+      d.parking_cmd = ParkingCmd::RELEASE;
+    }
+  }
+  prev_spare_1_ = keys.spare_1;
+  prev_start_ = keys.start;
+
+  // 3) 急停跟随（仅通讯健康时可信；信号丢失时所有位清零，不会误触发）
   const bool estop_pressed = d.comm_ok && keys.estop;
   d.estop_active = estop_pressed;
 
-  // 3) 安全判定：信号丢失 / 心跳失速
+  // 4) 安全判定：信号丢失 / 心跳失速
   bool signal_lost = !read_ok || !keys.comm_ok;
   if (last_ok_ms_ < 0 || (now_ms - last_ok_ms_) > cfg_.comm_timeout_ms) {
     signal_lost = true;
@@ -104,7 +119,7 @@ RemoteController::Decision RemoteController::tick(int64_t now_ms,
     return d;
   }
 
-  // 4) 正常：加速/减速 边沿换档
+  // 5) 正常：加速/减速 边沿换档
   if (keys.speed_up && !prev_speed_up_) {
     const int ng = clamp_gear(gear_ + 1);
     if (ng != gear_) { gear_ = ng; d.gear_changed = true; }
@@ -117,7 +132,7 @@ RemoteController::Decision RemoteController::tick(int64_t now_ms,
   prev_speed_down_ = keys.speed_down;
   d.gear = gear_;
 
-  // 5) 方向 → 速度（档位上限再受全局硬限幅约束）
+  // 6) 方向 → 速度（档位上限再受全局硬限幅约束）
   const Gear &g = cfg_.gears[gear_];
   const float lin_cap = std::min(std::abs(g.linear), std::abs(cfg_.max_linear));
   const float ang_cap = std::min(std::abs(g.angular), std::abs(cfg_.max_angular));

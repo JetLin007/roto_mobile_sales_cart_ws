@@ -43,11 +43,54 @@ TEST(RemoteController, ParseKeysEstop) {
 
 TEST(RemoteController, ParseKeysAllDirections) {
   uint16_t w1 = BIT_UP | BIT_DOWN | BIT_LEFT | BIT_RIGHT | BIT_COMM_OK;
-  auto k = parse_keys(w1, BIT_DOOR_B | BIT_DOOR_C, BIT_START);
+  auto k = parse_keys(w1, BIT_DOOR_B | BIT_DOOR_C | BIT_SPARE_1, BIT_START);
   EXPECT_TRUE(k.up && k.down && k.left && k.right);
   EXPECT_TRUE(k.door_b && k.door_c);
+  EXPECT_TRUE(k.spare_1);
   EXPECT_TRUE(k.start);
   EXPECT_TRUE(k.comm_ok);
+}
+
+// ---------------------------------------------------------------------------
+// 驻车按键：备用1(W2 bit3)=驻车，START(W3 bit1)=解除驻车（边沿触发）
+// ---------------------------------------------------------------------------
+TEST(RemoteController, Spare1EdgeEngagesParking) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.spare_1 = true;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::ENGAGE);
+  d = c.tick(10, k, true);  // 持续按住不重复触发
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::NONE);
+  k.spare_1 = false;
+  c.tick(20, k, true);
+  k.spare_1 = true;
+  d = c.tick(30, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::ENGAGE);
+}
+
+TEST(RemoteController, StartEdgeReleasesParking) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.start = true;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::RELEASE);
+  d = c.tick(10, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::NONE);
+  k.start = false;
+  c.tick(20, k, true);
+  k.start = true;
+  d = c.tick(30, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::RELEASE);
+}
+
+TEST(RemoteController, ParkingKeysIgnoredWhenCommLost) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.spare_1 = true;
+  k.comm_ok = false;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.parking_cmd, RemoteController::ParkingCmd::NONE);
 }
 
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(robot_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 include_directories(include)
 
@@ -19,7 +20,7 @@ add_executable(state_mgr_node
   src/core/motion_arbiter.cpp
   src/node/state_mgr_node.cpp
 )
-ament_target_dependencies(state_mgr_node rclcpp robot_msgs)
+ament_target_dependencies(state_mgr_node rclcpp robot_msgs std_msgs)
 
 install(TARGETS state_mgr_node
   DESTINATION lib/${PROJECT_NAME}
