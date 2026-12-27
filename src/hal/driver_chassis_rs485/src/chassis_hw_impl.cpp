@@ -143,6 +143,16 @@ class ChassisDriverHw : public ChassisDriverBase {
                        FC_WRITE_SINGLE, resp);
   }
 
+  bool hw_write_brake(bool lock) override {
+    if (fd_ < 0) return false;
+    ModbusResponse resp;
+    // FC06 写 0x0007 抱闸测试：0=锁（驻车）；解除驻车写 2=自动
+    // （实测 1=释放会让电机保持未使能、无法运动；2=自动恢复随速度指令正常驱动）
+    const uint16_t val = lock ? BRAKE_LOCK : BRAKE_AUTO;
+    return transaction(build_write_single(slave_, reg::BRAKE_TEST, val),
+                       FC_WRITE_SINGLE, resp);
+  }
+
   bool hw_read_feedback(ChassisFeedback &fb) override {
     if (fd_ < 0) { fb.comm_ok = false; return false; }
     ModbusResponse resp;

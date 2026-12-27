@@ -64,6 +64,13 @@ class ChassisController {
   // OTA → NORMAL。force=true 即使 FAULT 也强切回 NORMAL（清故障）。
   bool exit_ota(bool force, int64_t now_ms, std::string &err);
 
+  // ---- 驻车联锁 ----
+  // on=true 驻车（抱闸锁止）：tick 恒 ESTOP、忽略速度指令，直到 on=false 解除。
+  // 解除后清看门狗缓存，必须收到新的有效 /cmd_vel 才允许运动（不沿用驻车前指令）。
+  // OTA 模式拒绝（避免与 YMODEM 总线冲突）。
+  bool set_parked(bool on, int64_t now_ms, std::string &err);
+  bool parked() const { return parked_; }
+
   // ---- 反馈 ----
   void mark_feedback_ok(int64_t now_ms);    // 成功读到 → 刷新在线
   void mark_feedback_fail(int64_t now_ms);  // 读失败 → 累计，超 offline_timeout → FAULT
@@ -92,6 +99,7 @@ class ChassisController {
   float last_linear_ = 0.0f;
   float last_angular_ = 0.0f;
   bool estop_latched_ = false;  // 看门狗触发后置位，新有效指令清除
+  bool parked_ = false;         // 驻车锁止：true 时禁止一切运动
 
   // 反馈在线
   int64_t last_feedback_ms_ = -1;

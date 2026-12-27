@@ -36,6 +36,7 @@
 #include "robot_msgs/msg/sku_stock.hpp"
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
+#include "robot_msgs/srv/chassis_parking.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +60,7 @@ using robot_msgs::msg::MotionCommand;
 using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::StateGet;
 using robot_msgs::srv::StateSet;
+using robot_msgs::srv::ChassisParking;
 namespace core = service_state_mgr::core;
 
 class StateMgrNode : public rclcpp::Node {
@@ -141,6 +143,8 @@ class StateMgrNode : public rclcpp::Node {
     srv_set_ = this->create_service<StateSet>(
         "/state/set",
         std::bind(&StateMgrNode::on_set, this, std::placeholders::_1, std::placeholders::_2));
+    // 底盘驻车/解除驻车（cmd/device PARKING_BRAKE/PARKING_RELEASE → /chassis/parking）
+    srv_parking_client_ = this->create_client<ChassisParking>("/chassis/parking");
 
     // 记录启动时刻，用于 INIT 自检截止判定
     start_ms_ = now_ms();
@@ -267,8 +271,51 @@ class StateMgrNode : public rclcpp::Node {
       publish_snapshot();
       // EXIT_REMOTE 即使转移被拒也清会话/停车（安全兜底），故一律回 SUCCESS
       publish_device_ack(msg->header.msg_id, CommandAck::ACK_SUCCESS);
+    } else if (msg->command == D::CMD_PARKING_BRAKE ||
+               msg->command == D::CMD_PARKING_RELEASE) {
+      // 驻车/解除驻车：enable 为目标状态（true=驻车锁止，false=解除驻车）。
+      // 解码层已优先取顶层/params.enable，缺失时按 command 推导默认值。
+      const bool engage = msg->enable;
+      if (engage) {
+        publish_cmd_stop();  // 立即下发零速，配合底盘驻车联锁
+      }
+      handle_parking_cmd(msg->header.msg_id, engage);
     }
     // SET_TEMPERATURE / FORCE_UNLOCK / STOP 由 app_order_task 消费并回 ACK。
+  }
+
+  // 调用底盘 /chassis/parking 执行驻车/解除驻车，并按结果回 cmd/device ACK。
+  // 驻车联锁在底盘驱动内强制生效（驻车期间忽略一切速度指令），无需在此门禁运动帧。
+  void handle_parking_cmd(const std::string & ack_msg_id, bool engage) {
+    if (!srv_parking_client_->service_is_ready()) {
+      RCLCPP_WARN(this->get_logger(),
+                  "PARKING %s rejected: /chassis/parking unavailable",
+                  engage ? "BRAKE" : "RELEASE");
+      publish_device_ack(ack_msg_id, CommandAck::ACK_FAILED,
+                         "chassis parking service unavailable");
+      return;
+    }
+    auto req = std::make_shared<ChassisParking::Request>();
+    req->enable = engage;
+    srv_parking_client_->async_send_request(
+        req,
+        [this, ack_msg_id, engage](
+            rclcpp::Client<ChassisParking>::SharedFuture future) {
+          auto resp = future.get();
+          if (resp->accepted) {
+            RCLCPP_INFO(this->get_logger(), "PARKING %s OK: parked=%d (%s)",
+                        engage ? "BRAKE" : "RELEASE",
+                        static_cast<int>(resp->parked), resp->message.c_str());
+            publish_device_ack(ack_msg_id, CommandAck::ACK_SUCCESS);
+          } else {
+            RCLCPP_WARN(this->get_logger(), "PARKING %s FAILED: %s (%s)",
+                        engage ? "BRAKE" : "RELEASE",
+                        resp->error_code.c_str(), resp->message.c_str());
+            publish_device_ack(
+                ack_msg_id, CommandAck::ACK_FAILED,
+                resp->error_code.empty() ? resp->message : resp->error_code);
+          }
+        });
   }
 
   // cmd/device 命令回执（协议 2.2.11）：仅 ENTER/EXIT_REMOTE 在此发；其余 device
@@ -583,6 +630,7 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Publisher<CommandAck>::SharedPtr pub_cloud_ack_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
+  rclcpp::Client<ChassisParking>::SharedPtr srv_parking_client_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;

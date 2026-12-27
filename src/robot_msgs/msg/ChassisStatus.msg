@@ -13,3 +13,4 @@ uint32 fault_code         # STM32 故障码，0=无故障
 bool estop                # 急停硬线状态（架构 §4.4 安全状态机输入）
 bool online               # 60ms（3 帧）内是否收到有效应答
 string firmware_version   # 底盘固件版本，如 "v1.0.0"；空=未知（旧固件/离线）
+bool parked               # 是否处于驻车状态（抱闸锁止，禁止运动）

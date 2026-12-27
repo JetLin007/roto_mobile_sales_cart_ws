@@ -232,6 +232,8 @@ const char * device_cmd_to_str(uint8_t c) {
     case D::CMD_STOP:            return "STOP";
     case D::CMD_ENTER_REMOTE:    return "ENTER_REMOTE";
     case D::CMD_EXIT_REMOTE:     return "EXIT_REMOTE";
+    case D::CMD_PARKING_BRAKE:   return "PARKING_BRAKE";
+    case D::CMD_PARKING_RELEASE: return "PARKING_RELEASE";
     default: return "STOP";
   }
 }
@@ -244,6 +246,8 @@ bool parse_device_cmd(const std::string & s, uint8_t & out) {
   if (s == "EXIT_REMOTE")     { out = D::CMD_EXIT_REMOTE; return true; }
   if (s == "SIM_ALARM_ON")    { out = D::CMD_SIM_ALARM_ON; return true; }
   if (s == "SIM_ALARM_OFF")   { out = D::CMD_SIM_ALARM_OFF; return true; }
+  if (s == "PARKING_BRAKE")   { out = D::CMD_PARKING_BRAKE; return true; }
+  if (s == "PARKING_RELEASE") { out = D::CMD_PARKING_RELEASE; return true; }
   return false;
 }
 
@@ -435,12 +439,13 @@ bool decode_device_command(const json & j, const std::string & cart_id,
     err = "field not string or number: command"; return false;
   }
   // enable：UI 下发的目标状态（可选）。UI 每次操作连发 ON(5)+OFF(6) 一对，两条 enable 相同，
-  // 设备端须以 enable 为准判断开/关。缺失时按 command 推导默认值，兼容旧客户端/探针（5→true / 6→false）。
+  // 设备端须以 enable 为准判断开/关。优先顶层 enable，其次 params.enable（模拟器
+  // PARKING_BRAKE/PARKING_RELEASE 把 enable 放在 params 内）。均缺失时按 command 推导默认值。
+  bool enable_present = false;
   auto eit = j.find("enable");
   if (eit != j.end() && eit->is_boolean()) {
     out.enable = eit->get<bool>();
-  } else {
-    out.enable = (out.command == D::CMD_SIM_ALARM_ON);
+    enable_present = true;
   }
   out.expire_at_ms = opt_i64(j, "expire_at", 0);
   fill_header(out.header, msg_id, ts, cart_id);
@@ -454,6 +459,17 @@ bool decode_device_command(const json & j, const std::string & cart_id,
     if (tt != p.end() && tt->is_number()) out.target_temp = tt->get<float>();
     std::string unit = opt_str(p, "unit");
     out.unit = (unit == "F") ? D::UNIT_F : D::UNIT_C;
+    if (!enable_present) {
+      auto pe = p.find("enable");
+      if (pe != p.end() && pe->is_boolean()) {
+        out.enable = pe->get<bool>();
+        enable_present = true;
+      }
+    }
+  }
+  if (!enable_present) {
+    out.enable = (out.command == D::CMD_SIM_ALARM_ON ||
+                  out.command == D::CMD_PARKING_BRAKE);
   }
   // ENTER_REMOTE 条件必填（协议 2.2.5 allOf）
   if (out.command == D::CMD_ENTER_REMOTE) {

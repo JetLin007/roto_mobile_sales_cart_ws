@@ -30,6 +30,11 @@ constexpr uint16_t FW_VERSION_PATCH  = 0x0009;  // R  固件修订号，如 0x00
 constexpr uint16_t CMD_APPLY = 1;  // 应用当前目标速度
 constexpr uint16_t CMD_ESTOP = 2;  // 急停
 
+// brake_test (0x0007) 取值
+constexpr uint16_t BRAKE_LOCK = 0;     // 抱闸锁止（驻车）
+constexpr uint16_t BRAKE_RELEASE = 1;  // 抱闸释放（解除驻车）
+constexpr uint16_t BRAKE_AUTO = 2;     // 自动（仅大研固件）
+
 // 速度寄存器分辨率：物理值 = 寄存器值 / VEL_SCALE
 constexpr float VEL_SCALE = 100.0f;
 

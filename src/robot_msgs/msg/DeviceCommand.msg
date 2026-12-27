@@ -6,6 +6,8 @@ uint8 CMD_ENTER_REMOTE=3
 uint8 CMD_EXIT_REMOTE=4
 uint8 CMD_SIM_ALARM_ON=5   # 联调专用：一键开启模拟异常告警（BMS 保护轮换 + 周期自检告警）
 uint8 CMD_SIM_ALARM_OFF=6  # 联调专用：一键关闭模拟异常告警（BMS 数据恢复→告警 CLEARED，停发周期告警）
+uint8 CMD_PARKING_BRAKE=7  # 驻车：抱闸锁止（底盘禁止运动，需解除驻车后才能控制底盘）
+uint8 CMD_PARKING_RELEASE=8 # 解除驻车：抱闸释放（允许控制底盘运动）
 uint8 UNIT_C=0
 uint8 UNIT_F=1
 

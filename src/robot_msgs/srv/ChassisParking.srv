@@ -1,0 +1,7 @@
+# /chassis/parking：驻车（抱闸锁止）/ 解除驻车（抱闸释放）
+bool enable                 # true=驻车（禁止底盘运动）；false=解除驻车
+---
+bool accepted
+bool parked                 # 执行后的驻车状态
+string error_code
+string message

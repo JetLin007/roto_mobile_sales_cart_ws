@@ -20,6 +20,7 @@ using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::ChassisOtaEnter;
 using robot_msgs::srv::ChassisOtaExit;
 using robot_msgs::srv::ChassisOtaFlash;
+using robot_msgs::srv::ChassisParking;
 
 namespace driver_chassis_rs485 {
 
@@ -92,6 +93,10 @@ ChassisDriverBase::ChassisDriverBase(const std::string &node_name)
   srv_ota_flash_ = this->create_service<ChassisOtaFlash>(
       "/chassis/ota/flash",
       std::bind(&ChassisDriverBase::on_ota_flash, this, std::placeholders::_1,
+                std::placeholders::_2));
+  srv_parking_ = this->create_service<ChassisParking>(
+      "/chassis/parking",
+      std::bind(&ChassisDriverBase::on_parking, this, std::placeholders::_1,
                 std::placeholders::_2));
 
   // ---- 控制环 ----
@@ -213,6 +218,45 @@ void ChassisDriverBase::on_ota_flash(
               static_cast<int>(ok), resp->message.c_str());
 }
 
+void ChassisDriverBase::on_parking(
+    const std::shared_ptr<ChassisParking::Request> req,
+    const std::shared_ptr<ChassisParking::Response> resp) {
+  const bool engage = req->enable;
+  const bool prev_parked = controller_->parked();
+  std::string err;
+  if (!controller_->set_parked(engage, now_ms(), err)) {
+    resp->accepted = false;
+    resp->parked = prev_parked;
+    resp->error_code = "E_STATE";
+    resp->message = err;
+    RCLCPP_WARN(this->get_logger(), "/chassis/parking enable=%d rejected: %s",
+                static_cast<int>(engage), err.c_str());
+    return;
+  }
+  // 写硬件抱闸寄存器 0x0007（0=锁 1=释放）；串口懒打开
+  if (!hw_opened_) {
+    if (hw_open()) hw_opened_ = true;
+  }
+  if (!hw_opened_ || !hw_write_brake(engage)) {
+    // 硬件写失败：回滚软件联锁状态，保持云端口径与实际一致
+    std::string ignored;
+    controller_->set_parked(prev_parked, now_ms(), ignored);
+    resp->accepted = false;
+    resp->parked = prev_parked;
+    resp->error_code = "E_HW";
+    resp->message = "chassis brake register write failed";
+    RCLCPP_WARN(this->get_logger(), "/chassis/parking enable=%d hw write failed",
+                static_cast<int>(engage));
+    return;
+  }
+  resp->accepted = true;
+  resp->parked = controller_->parked();
+  resp->error_code = "";
+  resp->message = engage ? "parking engaged (brake locked)" : "parking released";
+  RCLCPP_INFO(this->get_logger(), "/chassis/parking enable=%d OK: %s",
+              static_cast<int>(engage), resp->message.c_str());
+}
+
 // ---------------------------------------------------------------------------
 // 20ms 控制环
 // ---------------------------------------------------------------------------
@@ -292,6 +336,7 @@ void ChassisDriverBase::publish_status(const ChassisFeedback &fb, int64_t now) {
   m.fault_code = fb.fault_code ? fb.fault_code : controller_->fault_code();
   m.estop = controller_->estop_latched() || fb.estop;
   m.online = controller_->online(now);
+  m.parked = controller_->parked();
   if (fb.fw_version_majmin != 0) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "v%u.%u.%u",

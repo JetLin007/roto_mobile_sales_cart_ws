@@ -28,6 +28,13 @@ float ChassisController::clamp_angular(float v) const {
 void ChassisController::on_cmd_vel(int64_t now_ms, float linear_x, float angular_z,
                                    bool enable) {
   last_cmd_ms_ = now_ms;
+  // 驻车期间忽略使能指令（不解除急停锁存），tick 恒 ESTOP
+  if (parked_) {
+    last_cmd_enable_ = false;
+    last_linear_ = 0.0f;
+    last_angular_ = 0.0f;
+    return;
+  }
   last_cmd_enable_ = enable;
   last_linear_ = linear_x;
   last_angular_ = angular_z;
@@ -53,6 +60,13 @@ ChassisController::Decision ChassisController::tick(int64_t now_ms) {
   // OTA：暂停运动控制（20ms 轮询挂起），不发速度帧
   if (mode_ == ChassisMode::OTA) {
     d.action = Action::IDLE;
+    return d;
+  }
+
+  // 驻车：恒急停，禁止一切运动（解除驻车后还需新的有效指令才恢复）
+  if (parked_) {
+    estop_latched_ = true;
+    d.action = Action::ESTOP;
     return d;
   }
 
@@ -110,6 +124,25 @@ bool ChassisController::exit_ota(bool force, int64_t now_ms, std::string &err) {
     return false;
   }
   mode_ = ChassisMode::NORMAL;
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// 驻车联锁
+// ----------------------------------------------------------------------------
+bool ChassisController::set_parked(bool on, int64_t now_ms, std::string &err) {
+  (void)now_ms;
+  if (mode_ == ChassisMode::OTA) {
+    err = "in OTA mode, parking rejected";
+    return false;
+  }
+  parked_ = on;
+  // 清空指令缓存并锁存急停：解除驻车后必须等新的有效 /cmd_vel 才运动
+  last_cmd_enable_ = false;
+  last_cmd_ms_ = -1;
+  last_linear_ = 0.0f;
+  last_angular_ = 0.0f;
+  estop_latched_ = true;
   return true;
 }
 

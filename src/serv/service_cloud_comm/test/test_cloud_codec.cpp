@@ -125,6 +125,25 @@ TEST(CloudCodecDecode, DeviceCommandValidAndEnterRemoteGuard) {
   EXPECT_FALSE(decode_device_command(enter, kCart, out, err));
 }
 
+TEST(CloudCodecDecode, ParkingCommandsWithParamsEnable) {
+  robot_msgs::msg::DeviceCommand out;
+  std::string err;
+  json brake = json::parse(R"({"msg_id":"p1","timestamp":1,"operator_id":"op","target":"CHASSIS","module_id":"CHASSIS-01","command":"PARKING_BRAKE","params":{"enable":true}})");
+  ASSERT_TRUE(decode_device_command(brake, kCart, out, err)) << err;
+  EXPECT_EQ(out.command, robot_msgs::msg::DeviceCommand::CMD_PARKING_BRAKE);
+  EXPECT_TRUE(out.enable);
+
+  json release = json::parse(R"({"msg_id":"p2","timestamp":1,"operator_id":"op","target":"CHASSIS","module_id":"CHASSIS-01","command":"PARKING_RELEASE","params":{"enable":false}})");
+  ASSERT_TRUE(decode_device_command(release, kCart, out, err)) << err;
+  EXPECT_EQ(out.command, robot_msgs::msg::DeviceCommand::CMD_PARKING_RELEASE);
+  EXPECT_FALSE(out.enable);
+
+  // 缺 enable 时按 command 推导默认值
+  json brake_no_enable = json::parse(R"({"msg_id":"p3","timestamp":1,"operator_id":"op","target":"CHASSIS","module_id":"CHASSIS-01","command":"PARKING_BRAKE"})");
+  ASSERT_TRUE(decode_device_command(brake_no_enable, kCart, out, err)) << err;
+  EXPECT_TRUE(out.enable);
+}
+
 TEST(CloudCodecDecode, ConfigUpdateValidAndInvalid) {
   json ok = json::parse(R"({"msg_id":"cf1","timestamp":1,"config_id":"CFG-1","version":"v1.2","action":"UPDATE","payload":{"heartbeat_interval_sec":30},"checksum":"abc"})");
   robot_msgs::msg::ConfigUpdate out; std::string err;

@@ -64,6 +64,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ChassisOtaEnter.srv"
   "srv/ChassisOtaExit.srv"
   "srv/ChassisOtaFlash.srv"
+  "srv/ChassisParking.srv"
   "srv/ConfigReload.srv"
   "srv/DeviceControl.srv"
   "srv/PeripheralCmd.srv"

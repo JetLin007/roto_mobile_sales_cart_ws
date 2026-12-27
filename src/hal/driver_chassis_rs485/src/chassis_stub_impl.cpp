@@ -43,11 +43,21 @@ class ChassisDriverStub : public ChassisDriverBase {
     return true;
   }
 
+  bool hw_write_brake(bool lock) override {
+    std::lock_guard<std::mutex> lk(mutex_);
+    brake_locked_ = lock;
+    if (lock) {
+      target_linear_ = 0;
+      target_angular_ = 0;
+    }
+    return true;
+  }
+
   bool hw_read_feedback(ChassisFeedback &fb) override {
     std::lock_guard<std::mutex> lk(mutex_);
-    // stub：目标即实际
-    fb.actual_linear = target_linear_;
-    fb.actual_angular = target_angular_;
+    // stub：目标即实际（驻车锁止时实际速度恒 0）
+    fb.actual_linear = brake_locked_ ? 0 : target_linear_;
+    fb.actual_angular = brake_locked_ ? 0 : target_angular_;
     fb.left_status = 0;
     fb.right_status = 0;
     fb.comm_ok = true;
@@ -70,6 +80,7 @@ class ChassisDriverStub : public ChassisDriverBase {
   int16_t target_linear_ = 0;
   int16_t target_angular_ = 0;
   bool estop_ = false;
+  bool brake_locked_ = false;
 };
 
 }  // namespace driver_chassis_rs485

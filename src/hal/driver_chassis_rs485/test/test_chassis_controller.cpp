@@ -185,3 +185,38 @@ TEST(ChassisController, ForceExitResetsFaultToNormal) {
   EXPECT_EQ(c.fault_code(), 0u);
   EXPECT_FALSE(c.estop_latched());
 }
+
+// ---------------------------------------------------------------------------
+// 驻车联锁
+// ---------------------------------------------------------------------------
+TEST(ChassisController, ParkingBlocksMotionUntilRelease) {
+  ChassisController c(make_cfg());
+  c.on_cmd_vel(1000, 1.0f, 0.0f, true);
+  ASSERT_EQ(c.tick(1000).action, ChassisController::Action::WRITE_VELOCITY);
+
+  std::string err;
+  ASSERT_TRUE(c.set_parked(/*on=*/true, 1005, err));
+  EXPECT_TRUE(c.parked());
+  // 驻车期间即使收到有效速度指令也恒急停
+  c.on_cmd_vel(1010, 1.0f, 0.0f, true);
+  EXPECT_EQ(c.tick(1010).action, ChassisController::Action::ESTOP);
+  EXPECT_TRUE(c.estop_latched());
+
+  // 解除驻车后不沿用旧指令，必须等新的有效 /cmd_vel
+  ASSERT_TRUE(c.set_parked(/*on=*/false, 1020, err));
+  EXPECT_FALSE(c.parked());
+  EXPECT_EQ(c.tick(1020).action, ChassisController::Action::ESTOP);
+
+  c.on_cmd_vel(1030, 0.5f, 0.0f, true);
+  auto d = c.tick(1030);
+  EXPECT_EQ(d.action, ChassisController::Action::WRITE_VELOCITY);
+  EXPECT_EQ(d.linear_reg, 50);
+}
+
+TEST(ChassisController, ParkingRejectedInOta) {
+  ChassisController c(make_cfg());
+  std::string err;
+  ASSERT_TRUE(c.enter_ota(1000, err));
+  EXPECT_FALSE(c.set_parked(true, 1010, err));
+  EXPECT_FALSE(c.parked());
+}

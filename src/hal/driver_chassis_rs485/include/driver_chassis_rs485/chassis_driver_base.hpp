@@ -35,6 +35,7 @@
 #include "robot_msgs/srv/chassis_ota_enter.hpp"
 #include "robot_msgs/srv/chassis_ota_exit.hpp"
 #include "robot_msgs/srv/chassis_ota_flash.hpp"
+#include "robot_msgs/srv/chassis_parking.hpp"
 
 namespace driver_chassis_rs485 {
 
@@ -61,6 +62,7 @@ class ChassisDriverBase : public rclcpp::Node {
   virtual bool hw_open() = 0;                                          // 打开串口
   virtual bool hw_write_velocity(int16_t linear_reg, int16_t angular_reg) = 0;  // FC10
   virtual bool hw_write_estop() = 0;                                   // FC06 写 0x0002=2
+  virtual bool hw_write_brake(bool lock) = 0;                          // FC06 写 0x0007：0=锁 2=自动
   virtual bool hw_read_feedback(ChassisFeedback &fb) = 0;              // FC03 读 0x0003~0x0004
   // 底盘固件 YMODEM 烧录：发 0x41 触发帧后在同一 RS485 线上完成传输。
   // progress 为进度回调（0..100）；失败时填 err 返回 false。
@@ -81,6 +83,8 @@ class ChassisDriverBase : public rclcpp::Node {
                    const std::shared_ptr<robot_msgs::srv::ChassisOtaExit::Response> resp);
   void on_ota_flash(const std::shared_ptr<robot_msgs::srv::ChassisOtaFlash::Request> req,
                     const std::shared_ptr<robot_msgs::srv::ChassisOtaFlash::Response> resp);
+  void on_parking(const std::shared_ptr<robot_msgs::srv::ChassisParking::Request> req,
+                  const std::shared_ptr<robot_msgs::srv::ChassisParking::Response> resp);
 
   // ---- 周期控制环 ----
   void control_loop();
@@ -106,6 +110,7 @@ class ChassisDriverBase : public rclcpp::Node {
   rclcpp::Service<robot_msgs::srv::ChassisOtaEnter>::SharedPtr srv_ota_enter_;
   rclcpp::Service<robot_msgs::srv::ChassisOtaExit>::SharedPtr srv_ota_exit_;
   rclcpp::Service<robot_msgs::srv::ChassisOtaFlash>::SharedPtr srv_ota_flash_;
+  rclcpp::Service<robot_msgs::srv::ChassisParking>::SharedPtr srv_parking_;
   rclcpp::TimerBase::SharedPtr timer_;
 
   // 运行时状态
