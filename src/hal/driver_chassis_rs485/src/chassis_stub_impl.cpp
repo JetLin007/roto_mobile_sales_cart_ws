@@ -51,7 +51,9 @@ class ChassisDriverStub : public ChassisDriverBase {
     fb.left_status = 0;
     fb.right_status = 0;
     fb.comm_ok = true;
-    fb.estop = estop_;
+    // stub 模式硬件永远不会真的急停：fb.estop 恒 false，
+    // 由 controller 的 estop_latched_ 单独控制上报（避免看门狗锁死 fb.estop 后无法解除）
+    fb.estop = false;
     fb.fault_code = 0;
     return true;
   }

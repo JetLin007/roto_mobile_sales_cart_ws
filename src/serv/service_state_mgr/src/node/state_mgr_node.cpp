@@ -328,6 +328,7 @@ class StateMgrNode : public rclcpp::Node {
     f.seq = msg->seq;
     f.expire_at_ms = msg->expire_at_ms;
     f.control_session_id = msg->control_session_id;
+    f.note = msg->note;
     f.msg_id = msg->header.msg_id;
     f.timestamp_ms = msg->header.timestamp_ms;
     f.protocol_version = msg->header.protocol_version;
@@ -354,20 +355,23 @@ class StateMgrNode : public rclcpp::Node {
       c.control_session_id = f.control_session_id;
       c.seq = f.seq;
       c.expire_at_ms = f.expire_at_ms;
+      c.note = f.note;
       pub_cmd_vel_->publish(c);
     } else {
       publish_cmd_stop();
     }
   }
 
-  // 下发全零 /cmd_vel：会话结束/看门狗过期时立即停车，避免最后一帧指令持续执行
+  // 下发全零 /cmd_vel：会话结束/看门狗过期时立即停车，避免最后一帧指令持续执行。
+  // 注意保持 enable=true：这是“零速保持”而不是失能急停，否则 chassis 看门狗会把
+  // 持续收到但 enable=false 的兜底帧判定为 cmd_valid=false，并触发 estop 锁存。
   void publish_cmd_stop() {
     CmdVel c;
     c.header.timestamp_ms = now_ms();
     c.header.protocol_version = "1.3";
     c.linear_x = 0.0f;
     c.angular_z = 0.0f;
-    c.enable = false;
+    c.enable = true;
     c.source = robot_msgs::msg::CmdVel::SRC_CLOUD;
     pub_cmd_vel_->publish(c);
   }

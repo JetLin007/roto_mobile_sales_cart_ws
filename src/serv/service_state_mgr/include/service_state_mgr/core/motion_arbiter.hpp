@@ -18,8 +18,9 @@
 //   > SRC_CLOUD(2) 云端远控  >  SRC_LOCAL(1) 本地业务  >  SRC_NONE(0)
 //
 // 有效性：now_ms < expire_at_ms（帧未过期）。过期即视为该来源失效。
-// 遥控驱动(driver_remote_24g)在信号丢失时会主动发 enable=false 的帧，
-// 因此 RC 源失效时 arbiter 选中的就是停车帧——安全联锁在驱动层已闭环。
+// RC 源在 50Hz 持续发帧：空闲时 enable=true 零速，失联/急停时 enable=false。
+// 因此 RC 仅在“真正操作”时压制云端（有非零速度指令，或急停键按下）；
+// 空闲/失联的 RC 帧不压云端，但仍作为无其他来源时的兜底停车帧。
 //
 // 明确不做：不读时钟（时间由 node 注入 now_ms）、不发布 ROS 消息、
 //   不做云端会话/seq 门禁（那是 StateMachine::admit_motion 的职责，
@@ -47,6 +48,7 @@ class MotionArbiter {
     uint32_t seq{0};
     int64_t expire_at_ms{0};       // 帧过期时刻（UTC ms）；<= now 即失效
     std::string control_session_id;
+    std::string note;              // 仲裁说明：RC 停车原因（estop_pressed/comm_lost...）
     // ProtocolHeader 透传字段
     std::string msg_id;
     int64_t timestamp_ms{0};
@@ -63,8 +65,9 @@ class MotionArbiter {
   // 清除全部来源
   void clear_all();
 
-  // 选出当前应下发的帧：最高优先级且未过期的来源。
-  // 有有效帧返回 true 并写入 out；无有效帧返回 false（node 应发停车）。
+  // 选出当前应下发的帧：先按优先级找“主动指令”帧（ALARM 始终最高；RC 仅
+  // 非零速度或急停键按下时算主动；CLOUD/LOCAL 有效即生效），若无则回退到
+  // 最高优先级有效帧（通常是 RC 的停车/失联帧），全部过期返回 false。
   bool select(int64_t now_ms, Frame& out) const;
 
   // 当前缓存的最高优先级来源（用于日志/调试），无有效帧返回 SRC_NONE
@@ -74,6 +77,9 @@ class MotionArbiter {
   static bool is_still_valid(const Frame& f, int64_t now_ms) {
     return f.expire_at_ms > now_ms;
   }
+  // RC 是否在“主动操作”：非零速度指令，或急停键按下（enable=false 但 note=estop_pressed）。
+  // 空闲（enable=true 零速）与失联（comm_lost 等）不算主动，不压云端。
+  static bool is_rc_command_active(const Frame& f);
 
   mutable std::mutex mtx_;
   Frame latest_[5];  // 下标即 source（0..4）；只存 SRC_NONE..SRC_ALARM

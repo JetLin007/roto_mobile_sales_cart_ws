@@ -128,3 +128,55 @@ TEST(MotionArbiter, IllegalSourceIgnored) {
   MA::Frame out;
   EXPECT_FALSE(arb.select(now, out));
 }
+
+// RC 空闲（enable=true 零速）不压制云端远控
+TEST(MotionArbiter, RcIdleDoesNotBlockCloud) {
+  MA arb;
+  const int64_t now = 10000;
+  arb.feed(make_frame(MA::SRC_RC, 0.0f, 0.0f, true, now + 500, /*seq=*/2));
+  arb.feed(make_frame(MA::SRC_CLOUD, 0.5f, 0.0f, true, now + 500, /*seq=*/3));
+  MA::Frame out;
+  ASSERT_TRUE(arb.select(now, out));
+  EXPECT_EQ(out.source, MA::SRC_CLOUD);
+  EXPECT_FLOAT_EQ(out.linear_x, 0.5f);
+}
+
+// RC 失联停车帧（comm_lost）不压制云端远控
+TEST(MotionArbiter, RcCommLostDoesNotBlockCloud) {
+  MA arb;
+  const int64_t now = 10000;
+  MA::Frame rc = make_frame(MA::SRC_RC, 0.0f, 0.0f, false, now + 500, /*seq=*/2);
+  rc.note = "comm_lost";
+  arb.feed(rc);
+  arb.feed(make_frame(MA::SRC_CLOUD, 0.5f, 0.0f, true, now + 500, /*seq=*/3));
+  MA::Frame out;
+  ASSERT_TRUE(arb.select(now, out));
+  EXPECT_EQ(out.source, MA::SRC_CLOUD);
+}
+
+// RC 急停键按下（enable=false + note=estop_pressed）仍压制云端
+TEST(MotionArbiter, RcEstopOverridesCloud) {
+  MA arb;
+  const int64_t now = 10000;
+  MA::Frame rc = make_frame(MA::SRC_RC, 0.0f, 0.0f, false, now + 500, /*seq=*/2);
+  rc.note = "estop_pressed";
+  arb.feed(rc);
+  arb.feed(make_frame(MA::SRC_CLOUD, 0.5f, 0.0f, true, now + 500, /*seq=*/3));
+  MA::Frame out;
+  ASSERT_TRUE(arb.select(now, out));
+  EXPECT_EQ(out.source, MA::SRC_RC);
+  EXPECT_FALSE(out.enable);
+}
+
+// 无云端时，RC 失联帧仍作为兜底停车帧被选中
+TEST(MotionArbiter, RcCommLostAloneFallsBackToRcStop) {
+  MA arb;
+  const int64_t now = 10000;
+  MA::Frame rc = make_frame(MA::SRC_RC, 0.0f, 0.0f, false, now + 500, /*seq=*/2);
+  rc.note = "comm_lost";
+  arb.feed(rc);
+  MA::Frame out;
+  ASSERT_TRUE(arb.select(now, out));
+  EXPECT_EQ(out.source, MA::SRC_RC);
+  EXPECT_FALSE(out.enable);
+}
