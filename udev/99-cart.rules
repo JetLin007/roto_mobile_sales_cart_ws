@@ -15,7 +15,7 @@
 # ================================================================
 
 # ----------------------------------------------------------------
-# CH9344 Hub A — 物理 USB 路径 3-1.4 (8 路 485)
+# CH9344 Hub A — 物理 USB 路径 3-1.4.1 (8 路 485；3-1.4 为上游 Hub)
 # 两片 CH9344 共享 VID=1a86 PID=55d9，无独立 serial；且重枚举后内核名基址会
 # 漂移，因此优先使用下面的“物理路径 + 通道号(mod 8)”稳定匹配，KERNEL== 静态
 # 映射仅作兜底。
@@ -27,22 +27,24 @@
 # 物理通道稳定别名（2026-12-22 新增，优先于下方按内核名的静态映射）
 #
 # 故障现象：CH9344 在 USB -19（ENODEV）掉线重枚举后，ch9344 驱动分配的
-# tty 编号基址会整体后移（实测同一颗位于物理口 3-1.4 的 8 口芯片：开机为
+# tty 编号基址会整体后移（实测同一颗位于物理口 3-1.4.1 的 8 口芯片：开机为
 # ttyCH9344USB0~7，重枚举后变成 ttyCH9344USB8~15）。按 KERNEL=="...USB4"
 # 写死的别名随之消失，BMS 节点打不开 /dev/cart_485_port4，只能持续发 80% 兜底。
 #
-# 8 个口共用同一 USB 接口 3-1.4:1.0（bInterfaceNumber 全为 00），sysfs 无独立
+# 8 个口共用同一 USB 接口 3-1.4.1:1.0（bInterfaceNumber 全为 00），sysfs 无独立
 # 通道属性；但芯片通道号恒等于“内核名后缀 mod 8”（base=0 时 USB4=ch4；
 # base=8 时 USB12=ch4，2026-12-21/22 两天真机实测一致）。用 PROGRAM 现场算
 # 通道号，生成与枚举基址无关的 cart_485_port0~7；ch4 额外挂 cart_485_bms。
-# 仅对物理路径 KERNELS=="3-1.4" 的 Hub A 芯片生效，避免与第二颗 CH9344 冲突。
+# 仅对物理路径 KERNELS=="3-1.4.1" 的 Hub A 芯片生效，避免与第二颗 CH9344 冲突。
+# 注意：udev 规则内不能直接写 shell 的 ${var#prefix}/$((...))（会被当成 udev
+# 替换语法报 invalid substitution type），故 PROGRAM 用 case 模式匹配实现 mod 8。
 # 验证：
 #   udevadm control --reload-rules && udevadm trigger --subsystem-match=tty
 #   readlink -f /dev/cart_485_bms      # 当前应解析到 .../ttyCH9344USB<base+4>
 #   readlink -f /dev/cart_485_port4   # 与 cart_485_bms 指向同一 tty 设备
 # ----------------------------------------------------------------
-SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'k=%k; n=${k#ttyCH9344USB}; echo $((n % 8))'", SYMLINK+="cart_485_port%c", GROUP="dialout", MODE:="0660"
-SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'k=%k; n=${k#ttyCH9344USB}; echo $((n % 8))'", RESULT=="4", SYMLINK+="cart_485_bms"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", SYMLINK+="cart_485_port%c", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="4", SYMLINK+="cart_485_bms"
 
 # ---- 以下为按内核名的静态映射（保留作旧内核/第二颗 CH9344 的兜底）----
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB0",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port0",  GROUP="dialout", MODE:="0660"
@@ -70,7 +72,7 @@ SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB15", ATTRS{idVendor}=="1a86", ATTRS{idPro
 # ----------------------------------------------------------------
 # 语义别名（2026-12-21 已确认并启用）
 #
-# BMS 物理口 = Hub A（USB 路径 3-1.4）的通道 4，稳定别名 cart_485_port4。
+# BMS 物理口 = Hub A（USB 路径 3-1.4.1）的通道 4，稳定别名 cart_485_port4。
 # cart_485_bms 语义链接由文件前部“物理通道稳定别名”块（PROGRAM 按内核名后缀
 # mod 8 算通道号）生成，可兼容 CH9344 重枚举后 ttyCH9344USB4 -> USB12 的编号
 # 漂移；config/cart_config.json BMS-01 的 alias 与 launch 默认均使用稳定路径。
@@ -104,3 +106,10 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="c
 # SUBSYSTEM=="tty", KERNEL=="ttyS3", SYMLINK+="cart_uart3", GROUP="dialout", MODE:="0660"
 # SUBSYSTEM=="tty", KERNEL=="ttyS7", SYMLINK+="cart_uart7", GROUP="dialout", MODE:="0660"
 # SUBSYSTEM=="tty", KERNEL=="ttyS8", SYMLINK+="cart_uart8", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# CH9344 USB 禁用自动挂起 — 防止内核 USB 自动休眠导致整颗芯片掉线/重枚举
+# （现场多次出现 USB -19 ENODEV 掉线，重枚举后 tty 编号漂移）
+# 对所有 CH9344（VID=1a86 PID=55d9）生效
+# ----------------------------------------------------------------
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", ATTR{power/control}="on"
