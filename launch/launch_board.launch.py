@@ -85,6 +85,13 @@ BMS_LOW_SOC_THRESHOLD_PERCENT = int(os.environ.get('BMS_LOW_SOC_THRESHOLD_PERCEN
 BMS_LOW_SOC_CLEAR_HYSTERESIS_PERCENT = int(
     os.environ.get('BMS_LOW_SOC_CLEAR_HYSTERESIS_PERCENT', '2'))
 
+# ZL-GPS-012 GPS/北斗定位模块（RS485 Modbus-RTU，9600 8N1 从站 1，寄存器 150..181）。
+# 2026-12-28 真机实测：模块响应在 /dev/cart_485_port6（port5 全地址/波特率无应答），
+# 故默认用 port6；换线到其它口可设环境变量 GPS_SERIAL_PORT 覆盖，无需改代码。
+GPS_SERIAL_PORT = os.environ.get('GPS_SERIAL_PORT', '/dev/cart_485_port6').strip()
+GPS_BAUDRATE = int(os.environ.get('GPS_BAUDRATE', '9600'))
+GPS_SLAVE_ID = int(os.environ.get('GPS_SLAVE_ID', '1'))
+
 
 # 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
 # 配置 CLOUD_MQTT_TOPIC_PREFIX 后全部加前缀，落在设备账号被授权的 cart/<device_id>/# 命名空间。
@@ -182,7 +189,15 @@ def generate_launch_description():
                               description='PYLON 派能 BMS 的 RS485 串口（udev 按物理 USB 口 3-1.4 + 通道4 生成稳定别名；'
                                           'cart_485_port4 与语义别名 cart_485_bms 等价，不随 ttyCH9344USB 编号漂移）'),
         # ---- HAL 层（真实硬件，hw 版本）----
-        Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps'),
+        Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps',
+             parameters=[{
+                 'serial_port': GPS_SERIAL_PORT,
+                 'baudrate': GPS_BAUDRATE,
+                 'slave_id': GPS_SLAVE_ID,
+                 'poll_hz': 1.0,
+                 'request_timeout_ms': 1000,
+                 'retries': 2,
+             }]),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
         Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio'),
         Node(package='driver_camera', executable='driver_camera_hw', name='driver_camera'),
