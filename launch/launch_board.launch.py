@@ -92,6 +92,23 @@ GPS_SERIAL_PORT = os.environ.get('GPS_SERIAL_PORT', '/dev/cart_485_port6').strip
 GPS_BAUDRATE = int(os.environ.get('GPS_BAUDRATE', '9600'))
 GPS_SLAVE_ID = int(os.environ.get('GPS_SLAVE_ID', '1'))
 
+# 数字量 IO 门锁模块（汇控电子 HK-8DO-8DI，RS485 Modbus RTU）：
+# 2026-12-28 真机实测：/dev/cart_485_port7，38400 8N1，从站 1。
+# 4 路门锁：通道 1~4 = 遥控器 A/B/C/D 门键；channel_modules 为 通道→模块 ID 映射，
+# 云端 FORCE_UNLOCK 与订单 ACTION_UNLOCK 按 module_id 查表开锁。
+# 云端按钮定义（2026-12-28 确认）：A=饮料柜 B=文创柜 C=冰柜 D=咖啡机柜，
+# 故 ch1=饮料柜(FRIDGE-01) ch2=文创柜(MERCH-01) ch3=冰柜(ICE-01) ch4=咖啡机柜(COFFEE-01)。
+# 现场调整映射/时长可直接用环境变量覆盖（无需改代码）。
+GPIO_SERIAL_PORT = os.environ.get('GPIO_SERIAL_PORT', '/dev/cart_485_port7').strip()
+GPIO_BAUDRATE = int(os.environ.get('GPIO_BAUDRATE', '38400'))
+GPIO_SLAVE_ID = int(os.environ.get('GPIO_SLAVE_ID', '1'))
+GPIO_PULSE_MS = int(os.environ.get('GPIO_PULSE_MS', '1000'))
+GPIO_CHANNEL_COUNT = int(os.environ.get('GPIO_CHANNEL_COUNT', '4'))
+GPIO_CHANNEL_MODULES = [
+    m.strip() for m in os.environ.get(
+        'GPIO_CHANNEL_MODULES', 'FRIDGE-01,MERCH-01,ICE-01,COFFEE-01').split(',')
+]
+
 
 # 19 个云端 topic 裸名，必须与 mqtt_cloud_bridge.cpp 的 declare_parameter 默认值一一对应。
 # 配置 CLOUD_MQTT_TOPIC_PREFIX 后全部加前缀，落在设备账号被授权的 cart/<device_id>/# 命名空间。
@@ -199,7 +216,18 @@ def generate_launch_description():
                  'retries': 2,
              }]),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
-        Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio'),
+        # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
+        # 通道1~4 对应遥控 A/B/C/D 门键；软件脉冲开锁（写1→pulse_ms→写0）
+        Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio',
+             parameters=[{
+                 'serial_port': GPIO_SERIAL_PORT,
+                 'baudrate': GPIO_BAUDRATE,
+                 'slave_id': GPIO_SLAVE_ID,
+                 'channel_count': GPIO_CHANNEL_COUNT,
+                 'channel_modules': GPIO_CHANNEL_MODULES,
+                 'pulse_ms': GPIO_PULSE_MS,
+                 'cart_id': CART_ID,
+             }]),
         Node(package='driver_camera', executable='driver_camera_hw', name='driver_camera'),
         Node(package='driver_chassis_rs485', executable='driver_chassis_hw', name='driver_chassis',
              parameters=[{
@@ -280,6 +308,7 @@ def generate_launch_description():
              parameters=[{
                  'cart_id': CART_ID,
                  'rfid_external_enabled': True,
+                 'gpio_lock_enabled': True,
                  'rfid_settlement_gate_enabled': RFID_SETTLEMENT_GATE_ENABLED,
                  'rfid_final_timeout_sec': RFID_FINAL_TIMEOUT_SEC,
              }]),

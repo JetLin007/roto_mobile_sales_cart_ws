@@ -128,7 +128,13 @@ def generate_launch_description():
         # ---- HAL 层（stub：无真实硬件，发假数据）----
         Node(package='driver_gps', executable='driver_gps_stub', name='driver_gps'),
         Node(package='driver_ultrasonic', executable='driver_ultrasonic_stub', name='driver_ultrasonic'),
-        Node(package='driver_gpio', executable='driver_gpio_stub', name='driver_gpio'),
+        Node(package='driver_gpio', executable='driver_gpio_stub', name='driver_gpio',
+             parameters=[{
+                 'channel_count': 4,
+                 'channel_modules': ['MERCH-01', 'FRIDGE-01', 'ICE-01', 'COFFEE-01'],
+                 'pulse_ms': 1000,
+                 'cart_id': CART_ID,
+             }]),
         Node(package='driver_camera', executable='driver_camera_stub', name='driver_camera'),
         # 底盘 stub：不打开串口，20ms 控制环发 /chassis/status|mode|io_status，
         # 反馈 comm_ok=true / fault_code=0 / estop=false → state_mgr 判定 chassis 在线
@@ -173,6 +179,7 @@ def generate_launch_description():
         # ---- App 层 ----
         Node(package='app_order_task', executable='app_order_task_node', name='app_order_task',
              parameters=[{'cart_id': CART_ID,
+                          'gpio_lock_enabled': True,
                           'sim_fail_all_actions': LaunchConfiguration('sim_order_fail_all'),
                           'sim_fail_random_prob': LaunchConfiguration('sim_order_fail_prob')}]),
         Node(package='app_alarm_warn', executable='app_alarm_warn_node', name='app_alarm_warn',

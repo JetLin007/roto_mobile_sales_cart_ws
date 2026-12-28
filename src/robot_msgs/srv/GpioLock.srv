@@ -1,0 +1,10 @@
+# /gpio/lock：门锁开锁（driver_gpio 统一做 module_id/通道映射 + 软件脉冲）
+string module_id             # 逻辑模块 ID（如 MERCH-01）；非空时按 channel_modules 查表
+uint8 channel                # 1..8；module_id 为空时直接指定通道；0=按 module_id 查表
+int32 hold_ms                # 开锁保持时长(ms)；0=使用驱动默认 pulse_ms；到时自动写 0 上锁
+string source                # 来源审计（CLOUD/ORDER/REMOTE），仅日志
+---
+bool accepted
+uint8 channel                # 实际驱动的通道（1..8；失败为 0）
+string error_code            # E_ARGS / E_MAP / E_IO
+string message

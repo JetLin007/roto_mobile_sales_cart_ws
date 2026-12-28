@@ -94,6 +94,44 @@ TEST(RemoteController, ParkingKeysIgnoredWhenCommLost) {
 }
 
 // ---------------------------------------------------------------------------
+// 门键 A/B/C/D：边沿触发 → 通道 1~4 开锁事件（bit0..bit3）
+// ---------------------------------------------------------------------------
+TEST(RemoteController, DoorKeysEdgeEventsMapToChannels) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.door_a = true;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.door_events, 0x01u);
+  d = c.tick(10, k, true);  // 持续按住不重复触发
+  EXPECT_EQ(d.door_events, 0u);
+
+  k.door_a = false;
+  c.tick(20, k, true);
+  k.door_d = true;  // D 门 → 通道 4
+  d = c.tick(30, k, true);
+  EXPECT_EQ(d.door_events, 0x08u);
+}
+
+TEST(RemoteController, DoorKeysIgnoredWhenCommLost) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.door_b = true;
+  k.comm_ok = false;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.door_events, 0u);
+}
+
+TEST(RemoteController, DoorKeysStillWorkWhenEstopPressed) {
+  RemoteController c;
+  auto k = healthy_keys();
+  k.estop = true;
+  k.door_c = true;
+  auto d = c.tick(0, k, true);
+  EXPECT_EQ(d.door_events, 0x04u);  // C 门 → 通道 3，急停不阻止开门
+  EXPECT_FALSE(d.enable);
+}
+
+// ---------------------------------------------------------------------------
 // 方向 → 速度（默认档位 1：0.70 / 1.00）
 // ---------------------------------------------------------------------------
 TEST(RemoteController, ForwardMapsToPositiveLinear) {

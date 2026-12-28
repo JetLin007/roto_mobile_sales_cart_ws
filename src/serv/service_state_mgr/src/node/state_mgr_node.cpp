@@ -25,6 +25,7 @@
 #include "robot_msgs/msg/chassis_mode.hpp"
 #include "robot_msgs/msg/chassis_status.hpp"
 #include "robot_msgs/msg/geo_location.hpp"
+#include "robot_msgs/msg/gpio_status.hpp"
 #include "robot_msgs/msg/local_ui_status.hpp"
 #include "robot_msgs/msg/command_ack.hpp"
 #include "robot_msgs/msg/device_command.hpp"
@@ -37,7 +38,9 @@
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
 #include "robot_msgs/srv/chassis_parking.hpp"
+#include "robot_msgs/srv/gpio_lock.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/u_int8.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +57,7 @@ using robot_msgs::msg::ChassisIoStatus;
 using robot_msgs::msg::ChassisMode;
 using robot_msgs::msg::ChassisStatus;
 using robot_msgs::msg::GeoLocation;
+using robot_msgs::msg::GpioStatus;
 using robot_msgs::msg::LocalUiStatus;
 using robot_msgs::msg::CommandAck;
 using robot_msgs::msg::DeviceCommand;
@@ -62,6 +66,7 @@ using robot_msgs::msg::CmdVel;
 using robot_msgs::srv::StateGet;
 using robot_msgs::srv::StateSet;
 using robot_msgs::srv::ChassisParking;
+using robot_msgs::srv::GpioLock;
 namespace core = service_state_mgr::core;
 
 class StateMgrNode : public rclcpp::Node {
@@ -78,6 +83,12 @@ class StateMgrNode : public rclcpp::Node {
     this->declare_parameter("critical_drivers",
                             std::vector<std::string>{"chassis", "bms"});
     this->declare_parameter("motion_watchdog_ms", 500); // 远控无有效帧超此时长 → 强制停车（协议 2.2.4）
+    // 门锁：遥控 A/B/C/D 门键 → /remote/door → /gpio/lock；/gpio/status 的 DI 上报 door_status
+    this->declare_parameter("remote_door_topic", "/remote/door");
+    this->declare_parameter("gpio_status_topic", "/gpio/status");
+    this->declare_parameter("gpio_lock_service", "/gpio/lock");
+    this->declare_parameter("door_open_level", 1);  // DI 位=该值表示门开（1=触发即开门，0=反相）
+    door_open_level_ = static_cast<int>(this->get_parameter("door_open_level").as_int());
 
     cart_id_ = this->get_parameter("cart_id").as_string();
     double hz = this->get_parameter("state_publish_hz").as_double();
@@ -143,6 +154,18 @@ class StateMgrNode : public rclcpp::Node {
     sub_remote_parking_ = this->create_subscription<std_msgs::msg::Bool>(
         remote_parking_topic, 10,
         std::bind(&StateMgrNode::remote_parking_callback, this, std::placeholders::_1));
+    // 2.4G 遥控门键 A/B/C/D → 门锁通道 1~4（转发到 /gpio/lock）
+    const std::string remote_door_topic =
+        this->get_parameter("remote_door_topic").as_string();
+    sub_remote_door_ = this->create_subscription<std_msgs::msg::UInt8>(
+        remote_door_topic, 10,
+        std::bind(&StateMgrNode::remote_door_callback, this, std::placeholders::_1));
+    // driver_gpio 状态（DI 门磁位图 → state/report.inventory[].door_status）
+    const std::string gpio_status_topic =
+        this->get_parameter("gpio_status_topic").as_string();
+    sub_gpio_status_ = this->create_subscription<GpioStatus>(
+        gpio_status_topic, 10,
+        std::bind(&StateMgrNode::gpio_status_callback, this, std::placeholders::_1));
 
     // ---- 服务 ----
     srv_get_ = this->create_service<StateGet>(
@@ -153,6 +176,9 @@ class StateMgrNode : public rclcpp::Node {
         std::bind(&StateMgrNode::on_set, this, std::placeholders::_1, std::placeholders::_2));
     // 底盘驻车/解除驻车（cmd/device PARKING_BRAKE/PARKING_RELEASE → /chassis/parking）
     srv_parking_client_ = this->create_client<ChassisParking>("/chassis/parking");
+    // 门锁开锁服务（遥控 A/B/C/D → driver_gpio，软件脉冲后自动上锁）
+    srv_gpio_lock_client_ =
+        this->create_client<GpioLock>(this->get_parameter("gpio_lock_service").as_string());
 
     // 记录启动时刻，用于 INIT 自检截止判定
     start_ms_ = now_ms();
@@ -231,6 +257,11 @@ class StateMgrNode : public rclcpp::Node {
     }
     core_.heartbeat_seen(core::StateMachine::DRV_GPS, now_ms());  // GPS 可选，不影响自检
   }
+  // 门锁模块状态：保存最新输出/DI 位图，publish_snapshot 映射到 door_status
+  void gpio_status_callback(const GpioStatus::SharedPtr msg) {
+    std::lock_guard<std::mutex> lk(snap_mutex_);
+    latest_gpio_ = *msg;
+  }
 
   // 关键告警 → 自动降级 FAULT（安全兜底；业务节点也可主动 /state/set FAULT）
   void alarm_callback(const AlarmEvent::SharedPtr msg) {
@@ -290,6 +321,37 @@ class StateMgrNode : public rclcpp::Node {
       handle_parking_cmd(engage, /*send_ack=*/true, msg->header.msg_id, "CLOUD");
     }
     // SET_TEMPERATURE / FORCE_UNLOCK / STOP 由 app_order_task 消费并回 ACK。
+  }
+
+  // 2.4G 遥控门键（Q1200 A/B/C/D → 通道 1~4）：转发到 driver_gpio /gpio/lock。
+  // 遥控为人工安全兜底，不依赖整车状态（急停/静止时也可开门）。
+  void remote_door_callback(const std_msgs::msg::UInt8::SharedPtr msg) {
+    const uint8_t ch = msg->data;
+    if (ch < 1 || ch > 16) {
+      RCLCPP_WARN(this->get_logger(), "remote door ignored: invalid channel %u", ch);
+      return;
+    }
+    if (!srv_gpio_lock_client_->service_is_ready()) {
+      RCLCPP_WARN(this->get_logger(),
+                  "remote door ch%u rejected: /gpio/lock service unavailable", ch);
+      return;
+    }
+    auto req = std::make_shared<GpioLock::Request>();
+    req->module_id = "";
+    req->channel = ch;
+    req->hold_ms = 0;  // 0 = driver_gpio 默认 pulse_ms
+    req->source = "REMOTE";
+    srv_gpio_lock_client_->async_send_request(
+        req, [this, ch](rclcpp::Client<GpioLock>::SharedFuture future) {
+          auto resp = future.get();
+          if (resp->accepted) {
+            RCLCPP_INFO(this->get_logger(), "remote door ch%u unlock OK: %s",
+                        ch, resp->message.c_str());
+          } else {
+            RCLCPP_WARN(this->get_logger(), "remote door ch%u unlock FAILED: %s %s",
+                        ch, resp->error_code.c_str(), resp->message.c_str());
+          }
+        });
   }
 
   // 2.4G 遥控驻车按键（/remote/parking Bool）：true=驻车（备用1），false=解除驻车（START）。
@@ -484,7 +546,7 @@ class StateMgrNode : public rclcpp::Node {
   // 周期发布：聚合 CartState → /cloud/state；派生 LocalUiStatus → /local/cart/status
   // -------------------------------------------------------------------------
   // ---- 模拟库存/外设（Phase 3 云端联调用，真实硬件接入后替换为驱动数据）----
-  static std::vector<robot_msgs::msg::InventoryModule> build_mock_inventory() {
+  std::vector<robot_msgs::msg::InventoryModule> build_mock_inventory() {
     using robot_msgs::msg::InventoryModule;
     using robot_msgs::msg::PeripheralMaterial;
     using robot_msgs::msg::SkuStock;
@@ -522,6 +584,22 @@ class StateMgrNode : public rclcpp::Node {
     merch.sku_stock = {make_sku("COLA-330", 36, SkuStock::SOURCE_RFID),
                        make_sku("PEPSI-330", 24, SkuStock::SOURCE_RFID)};
     inv.push_back(merch);
+
+    // 门状态来自 driver_gpio /gpio/status：按 channel_modules 找模块对应通道，
+    // DI 位 == door_open_level → OPEN，否则 CLOSED；模块离线 → UNKNOWN。
+    // （调用方 publish_snapshot 已持有 snap_mutex_，此处直接读 latest_gpio_）
+    for (auto & mod : inv) {
+      for (std::size_t i = 0; i < latest_gpio_.channel_modules.size() && i < 16; ++i) {
+        if (latest_gpio_.channel_modules[i] != mod.module_id) continue;
+        if (!latest_gpio_.online) {
+          mod.door_status = "UNKNOWN";
+        } else {
+          const bool di = ((latest_gpio_.input_mask >> i) & 1u) != 0;
+          mod.door_status = (di == (door_open_level_ != 0)) ? "OPEN" : "CLOSED";
+        }
+        break;
+      }
+    }
     return inv;
   }
 
@@ -637,6 +715,8 @@ class StateMgrNode : public rclcpp::Node {
   BatteryStatus latest_battery_;
   GeoLocation latest_location_;
   ChassisStatus latest_chassis_;
+  GpioStatus latest_gpio_;
+  int door_open_level_{1};  // DI 位=该值表示门开
   int last_pub_state_{-1};  // -1 强制首帧发布
   std::atomic<uint64_t> msg_seq_{0};
 
@@ -653,11 +733,14 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
   rclcpp::Subscription<CmdVel>::SharedPtr sub_remote_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_remote_parking_;
+  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr sub_remote_door_;
+  rclcpp::Subscription<GpioStatus>::SharedPtr sub_gpio_status_;
   rclcpp::Publisher<CmdVel>::SharedPtr pub_cmd_vel_;
   rclcpp::Publisher<CommandAck>::SharedPtr pub_cloud_ack_;
   rclcpp::Service<StateGet>::SharedPtr srv_get_;
   rclcpp::Service<StateSet>::SharedPtr srv_set_;
   rclcpp::Client<ChassisParking>::SharedPtr srv_parking_client_;
+  rclcpp::Client<GpioLock>::SharedPtr srv_gpio_lock_client_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;

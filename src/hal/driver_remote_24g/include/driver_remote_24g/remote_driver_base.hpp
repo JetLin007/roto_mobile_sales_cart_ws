@@ -9,6 +9,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "robot_msgs/msg/cmd_vel.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/u_int8.hpp"
 
 namespace driver_remote_24g {
 
@@ -62,12 +63,14 @@ class RemoteDriverBase : public rclcpp::Node {
   int hb_stall_ms_;
   std::string output_topic_;
   std::string parking_topic_;  // 驻车按键事件（Bool: true=驻车 false=解除驻车）
+  std::string door_topic_;     // 门键事件（UInt8: 1~4 = A/B/C/D 门 → 门锁通道 1~4）
   std::string cart_id_;
   std::string protocol_version_;
 
   // ---- 资源 ----
   rclcpp::Publisher<robot_msgs::msg::CmdVel>::SharedPtr pub_cmd_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_parking_;
+  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr pub_door_;
   rclcpp::TimerBase::SharedPtr poll_timer_;
   std::unique_ptr<RemoteController> controller_;
 

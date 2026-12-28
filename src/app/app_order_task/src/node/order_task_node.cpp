@@ -37,11 +37,13 @@
 #include "robot_msgs/msg/task_query.hpp"
 #include "robot_msgs/srv/state_get.hpp"
 #include "robot_msgs/srv/state_set.hpp"
+#include "robot_msgs/srv/gpio_lock.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -61,6 +63,7 @@ using robot_msgs::msg::OrderCancel;
 using robot_msgs::msg::OrderCommand;
 using robot_msgs::msg::TaskEvent;
 using robot_msgs::msg::TaskQuery;
+using robot_msgs::srv::GpioLock;
 using robot_msgs::srv::StateGet;
 using robot_msgs::srv::StateSet;
 namespace core = app_order_task::core;
@@ -122,6 +125,14 @@ class OrderTaskNode : public rclcpp::Node {
     rfid_final_timeout_ms_ = static_cast<int64_t>(
         this->get_parameter("rfid_final_timeout_sec").as_double() * 1000.0);
 
+    // ---- 门锁驱动开关（driver_gpio /gpio/lock）----
+    // true（板端 launch_board 默认）：FORCE_UNLOCK（维护开柜）与柜类 ACTION_UNLOCK
+    //   履约都调用 driver_gpio 真实开锁；false（纯 sim/单测）：保持原模拟 ACK/时序。
+    this->declare_parameter<bool>("gpio_lock_enabled", false);
+    gpio_lock_enabled_ = this->get_parameter("gpio_lock_enabled").as_bool();
+    this->declare_parameter<std::string>("gpio_lock_service", "/gpio/lock");
+    const std::string gpio_service = this->get_parameter("gpio_lock_service").as_string();
+
     // ---- 发布者 ----
     pub_ack_ = this->create_publisher<CommandAck>("/cmd/ack", 10);
     pub_event_ = this->create_publisher<TaskEvent>("/task/event", 10);
@@ -173,6 +184,7 @@ class OrderTaskNode : public rclcpp::Node {
     svc_node_ = std::make_shared<rclcpp::Node>("order_task_svc_client");
     cli_get_ = svc_node_->create_client<StateGet>("/state/get");
     cli_set_ = svc_node_->create_client<StateSet>("/state/set");
+    gpio_lock_client_ = this->create_client<GpioLock>(gpio_service);
 
     // ---- 执行器（模拟；硬件就绪后换 PeripheralCmd 客户端实现）----
     // 注入订单异常模拟参数，联调时可按需开启；生产 launch_board 不传即默认全成功。
@@ -419,13 +431,93 @@ class OrderTaskNode : public rclcpp::Node {
     }
 
     // 6) 并行启动所有动作（模拟执行器；结果经 on_action_result 回流）
+    //    柜类 ACTION_UNLOCK 且 gpio_lock_enabled_ 时先真实开锁再启动时序
     for (const auto & a : cmd->actions) {
-      executor_->start(cmd->task_id, a, now,
-                       std::bind(&OrderTaskNode::on_action_result, this,
-                                 std::placeholders::_1, std::placeholders::_2));
+      start_action(cmd->task_id, a);
     }
     RCLCPP_INFO(this->get_logger(), "task %s accepted, %zu actions dispatched",
                 cmd->task_id.c_str(), cmd->actions.size());
+  }
+
+  // -------------------------------------------------------------------------
+  // 门锁开锁调用（/gpio/lock，driver_gpio 统一做 module_id→通道映射 + 软件脉冲）
+  // -------------------------------------------------------------------------
+  using UnlockCallback = std::function<void(bool ok, uint8_t channel,
+                                            const std::string & error_code,
+                                            const std::string & message)>;
+
+  void call_gpio_unlock(const std::string & module_id, uint8_t channel,
+                        int32_t hold_ms, const std::string & source,
+                        UnlockCallback cb) {
+    if (!gpio_lock_client_ || !gpio_lock_client_->service_is_ready()) {
+      RCLCPP_WARN(this->get_logger(),
+                  "gpio unlock unavailable (module='%s' ch=%u src=%s)",
+                  module_id.c_str(), channel, source.c_str());
+      cb(false, 0, "E_IO", "gpio lock service unavailable");
+      return;
+    }
+    auto req = std::make_shared<GpioLock::Request>();
+    req->module_id = module_id;
+    req->channel = channel;
+    req->hold_ms = hold_ms;
+    req->source = source;
+    gpio_lock_client_->async_send_request(
+        req, [cb = std::move(cb)](rclcpp::Client<GpioLock>::SharedFuture future) {
+          auto resp = future.get();
+          cb(resp->accepted, resp->channel, resp->error_code, resp->message);
+        });
+  }
+
+  // 启动单个动作：ACTION_UNLOCK 先真实开锁（成功才启动模拟时序，失败直接回流
+  // FAILED 终态，避免"门没开却报已开锁/已取货"）。其他动作直接交给执行器。
+  void start_action(const std::string & task_id,
+                    const robot_msgs::msg::OrderAction & a) {
+    const bool is_unlock =
+        (a.action_type == robot_msgs::msg::OrderAction::ACTION_UNLOCK);
+    if (!gpio_lock_enabled_ || !is_unlock) {
+      executor_->start(task_id, a, now_ms(),
+                       std::bind(&OrderTaskNode::on_action_result, this,
+                                 std::placeholders::_1, std::placeholders::_2));
+      return;
+    }
+    const std::string module = a.module_id.empty() ? a.cabinet_id : a.module_id;
+    // 开锁保持时长：订单 params.duration_sec 优先（取货窗口）；0=驱动默认 pulse_ms
+    const int32_t hold_ms =
+        a.params.duration_sec > 0
+            ? static_cast<int32_t>(a.params.duration_sec) * 1000
+            : 0;
+    RCLCPP_INFO(this->get_logger(),
+                "order ACTION_UNLOCK action=%s module='%s' -> /gpio/lock hold=%dms",
+                a.action_id.c_str(), module.c_str(), hold_ms);
+    call_gpio_unlock(
+        module, 0, hold_ms, "ORDER",
+        [this, task_id, a](bool ok, uint8_t ch, const std::string & ec,
+                           const std::string & emsg) {
+          if (ok) {
+            RCLCPP_INFO(this->get_logger(),
+                        "order ACTION_UNLOCK action=%s OK: channel=%u; start timing",
+                        a.action_id.c_str(), ch);
+            executor_->start(task_id, a, now_ms(),
+                             std::bind(&OrderTaskNode::on_action_result, this,
+                                       std::placeholders::_1, std::placeholders::_2));
+            return;
+          }
+          RCLCPP_ERROR(this->get_logger(),
+                       "order ACTION_UNLOCK action=%s FAILED: %s %s",
+                       a.action_id.c_str(), ec.c_str(), emsg.c_str());
+          robot_msgs::msg::PeripheralResult res;
+          res.action_id = a.action_id;
+          res.module_id = a.module_id.empty() ? a.cabinet_id : a.module_id;
+          res.status = robot_msgs::msg::PeripheralResult::STATUS_FAILED;
+          res.success_qty = 0;
+          res.failed_qty = a.params.qty;
+          res.error_code = (ec == "E_MAP" || ec == "E_ARGS") ? "INVALID_PARAMS"
+                                                              : "HARDWARE_FAULT";
+          res.message = emsg;
+          res.stage = "failed";
+          res.progress = -1;
+          on_action_result(task_id, res);
+        });
   }
 
   // -------------------------------------------------------------------------
@@ -825,11 +917,36 @@ class OrderTaskNode : public rclcpp::Node {
       publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
                   CommandAck::QR_NONE, false);
     } else if (msg->command == D::CMD_FORCE_UNLOCK) {
+      if (!gpio_lock_enabled_) {
+        RCLCPP_INFO(this->get_logger(),
+                    "device FORCE_UNLOCK target=%s module=%s (simulated OK)",
+                    msg->target.c_str(), msg->module_id.c_str());
+        publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
+                    CommandAck::QR_NONE, false);
+        return;
+      }
+      const std::string module = msg->module_id;
       RCLCPP_INFO(this->get_logger(),
-                  "device FORCE_UNLOCK target=%s module=%s (simulated OK)",
-                  msg->target.c_str(), msg->module_id.c_str());
-      publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
-                  CommandAck::QR_NONE, false);
+                  "device FORCE_UNLOCK target=%s module=%s -> /gpio/lock",
+                  msg->target.c_str(), module.c_str());
+      call_gpio_unlock(
+          module, 0, 0, "CLOUD",
+          [this, ack_id, module](bool ok, uint8_t ch, const std::string & ec,
+                                 const std::string & emsg) {
+            if (ok) {
+              RCLCPP_INFO(this->get_logger(),
+                          "device FORCE_UNLOCK module=%s OK (channel=%u)",
+                          module.c_str(), ch);
+              publish_ack(ack_id, "cmd/device", CommandAck::ACK_SUCCESS, {},
+                          CommandAck::QR_NONE, false);
+            } else {
+              RCLCPP_WARN(this->get_logger(),
+                          "device FORCE_UNLOCK module=%s FAILED: %s %s",
+                          module.c_str(), ec.c_str(), emsg.c_str());
+              publish_ack(ack_id, "cmd/device", CommandAck::ACK_FAILED, {},
+                          CommandAck::QR_NONE, false, "", "HARDWARE_FAULT");
+            }
+          });
     } else if (msg->command == D::CMD_STOP) {
       // 停止当前制作：模拟环境记日志并回执；真实环境由驱动停止外设 + 账本收尾。
       RCLCPP_INFO(this->get_logger(), "device STOP (simulated OK): ack current production stop");
@@ -855,6 +972,8 @@ class OrderTaskNode : public rclcpp::Node {
   // RFID 软门控（阶段二）：true=柜类动作以 RFID FINAL 为结算权威 + 超时兜底
   bool rfid_gate_enabled_ = true;
   int64_t rfid_final_timeout_ms_ = 60000;
+  // 门锁驱动开关（driver_gpio /gpio/lock）；false=模拟 ACK/时序
+  bool gpio_lock_enabled_ = false;
   // 每任务 FINAL 兜底定时器（与 rfid_actions_ 共用 rfid_ctx_mu_）
   std::unordered_map<std::string, rclcpp::TimerBase::SharedPtr> rfid_timeout_timers_;
 
@@ -892,6 +1011,7 @@ class OrderTaskNode : public rclcpp::Node {
   rclcpp::Subscription<RfidInventory>::SharedPtr sub_rfid_inventory_;
   rclcpp::Client<StateGet>::SharedPtr cli_get_;
   rclcpp::Client<StateSet>::SharedPtr cli_set_;
+  rclcpp::Client<GpioLock>::SharedPtr gpio_lock_client_;
   rclcpp::Node::SharedPtr svc_node_;  // 独立节点，专用于同步服务调用（见构造函数注释）
   rclcpp::TimerBase::SharedPtr exec_timer_;
 };

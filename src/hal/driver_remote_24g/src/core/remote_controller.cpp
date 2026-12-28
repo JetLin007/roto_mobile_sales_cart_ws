@@ -51,6 +51,7 @@ void RemoteController::reset() {
   prev_speed_down_ = false;
   prev_spare_1_ = false;
   prev_start_ = false;
+  for (bool & d : prev_door_) d = false;
   last_ok_ms_ = -1;
   last_hb_raw_ = 0xFF;
   last_hb_change_ms_ = -1;
@@ -83,6 +84,18 @@ RemoteController::Decision RemoteController::tick(int64_t now_ms,
   }
   prev_spare_1_ = keys.spare_1;
   prev_start_ = keys.start;
+
+  // 2.5) 门键边沿（A/B/C/D → 通道 1~4 开锁事件，仅通讯健康时有效）
+  //      门锁与行驶安全解耦：急停/静止期间仍允许开门，故放在急停返回之前。
+  {
+    const bool doors[4] = {keys.door_a, keys.door_b, keys.door_c, keys.door_d};
+    for (int i = 0; i < 4; ++i) {
+      if (d.comm_ok && doors[i] && !prev_door_[i]) {
+        d.door_events = static_cast<uint8_t>(d.door_events | (1u << i));
+      }
+      prev_door_[i] = doors[i];
+    }
+  }
 
   // 3) 急停跟随（仅通讯健康时可信；信号丢失时所有位清零，不会误触发）
   const bool estop_pressed = d.comm_ok && keys.estop;

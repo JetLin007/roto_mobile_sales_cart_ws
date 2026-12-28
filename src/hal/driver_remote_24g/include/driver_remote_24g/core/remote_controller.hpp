@@ -83,6 +83,7 @@ class RemoteController {
     int gear = 1;
     bool gear_changed = false;  // 本周期是否换档（用于日志/状态广播）
     ParkingCmd parking_cmd = ParkingCmd::NONE;  // 本周期驻车/解除驻车按键事件
+    uint8_t door_events = 0;    // 门键边沿事件位图：bit0=A(通道1)..bit3=D(通道4)
     std::string reason;         // 停车/急停原因（空=正常行驶）
   };
 
@@ -104,6 +105,7 @@ class RemoteController {
   bool prev_speed_down_ = false;
   bool prev_spare_1_ = false;  // 备用1（驻车）边沿检测
   bool prev_start_ = false;    // START（解除驻车）边沿检测
+  bool prev_door_[4] = {false, false, false, false};  // A/B/C/D 门键边沿检测
 
   // 健康追踪
   int64_t last_ok_ms_ = -1;            // 最近一次成功读取时间
