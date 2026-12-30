@@ -20,13 +20,6 @@ add_library(ultrasonic_modbus STATIC
 target_include_directories(ultrasonic_modbus PUBLIC include)
 ament_target_dependencies(ultrasonic_modbus rclcpp)
 
-add_executable(driver_ultrasonic_stub
-  src/ultrasonic_driver_base.cpp
-  src/ultrasonic_stub_impl.cpp
-)
-target_link_libraries(driver_ultrasonic_stub ultrasonic_modbus)
-ament_target_dependencies(driver_ultrasonic_stub rclcpp robot_msgs std_msgs sensor_msgs)
-
 add_executable(driver_ultrasonic_hw
   src/ultrasonic_driver_base.cpp
   src/ultrasonic_hw_impl.cpp
@@ -34,8 +27,21 @@ add_executable(driver_ultrasonic_hw
 target_link_libraries(driver_ultrasonic_hw ultrasonic_modbus)
 ament_target_dependencies(driver_ultrasonic_hw rclcpp robot_msgs std_msgs sensor_msgs)
 
-install(TARGETS driver_ultrasonic_stub driver_ultrasonic_hw
+install(TARGETS driver_ultrasonic_hw
   DESTINATION lib/${PROJECT_NAME}
 )
+
+# ---- 单测（纯逻辑，不连 ROS/串口/硬件）----
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  # Modbus-RTU 帧拼装 / CRC16 / 应答解析契约（金标准来自实机探测 E08 模组）
+  ament_add_gtest(test_modbus_crc
+    test/test_modbus_crc.cpp
+    src/ultrasonic_modbus.cpp
+  )
+  target_include_directories(test_modbus_crc PRIVATE include)
+  ament_target_dependencies(test_modbus_crc rclcpp)
+endif()
 
 ament_package()

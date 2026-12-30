@@ -221,8 +221,8 @@ def generate_launch_description():
                  'us_front_port': '/dev/cart_485_us_front',   # 前组 A05 一拖四（4 探头扇形朝前）
                  'us_back_port':  '/dev/cart_485_us_back',     # 后组 A05 一拖四（4 探头扇形朝后）
                  'us_side_port':  '/dev/cart_485_us_side',    # E08 转接模组（左/右 A24A）
-                 'modbus_timeout_ms': 500,                     # A05 读 4 探头响应可达 400ms
-                 'modbus_retries': 1,
+                 'modbus_timeout_ms': 800,                    # E08 有回波响应 ~200ms；无回波时少等提速
+                 'modbus_retries': 0,                        # E08 应答稳定不重试（重试拖慢帧率）
                  'fault_threshold': 3,                        # 连续 3 次失败判 offline
                  'offline_recovery_success': 5,               # 连续 5 次成功恢复 online
                  'topic_prefix': '/sensor/ultrasonic',         # 每路发布 /sensor/ultrasonic/<probe_id>

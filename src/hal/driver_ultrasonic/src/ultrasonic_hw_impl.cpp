@@ -26,8 +26,8 @@ class UltrasonicHw : public UltrasonicDriverBase {
     this->declare_parameter("us_front_port", "/dev/cart_485_us_front");
     this->declare_parameter("us_back_port", "/dev/cart_485_us_back");
     this->declare_parameter("us_side_port", "/dev/cart_485_us_side");
-    this->declare_parameter("modbus_timeout_ms", 500);
-    this->declare_parameter("modbus_retries", 1);
+    this->declare_parameter("modbus_timeout_ms", 800);   // E08 有回波响应 ~200ms；无回波时少等 700ms 提速
+    this->declare_parameter("modbus_retries", 0);       // E08 应答稳定，不重试（重试拖慢帧率）
 
     const std::string front_port = this->get_parameter("us_front_port").as_string();
     const std::string back_port = this->get_parameter("us_back_port").as_string();

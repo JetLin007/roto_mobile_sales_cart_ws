@@ -7,20 +7,25 @@
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/range.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace driver_ultrasonic {
 
 // ============================================================================
-// 超声波驱动基类（多通道调度）
+// 超声波驱动基类（多通道并行调度）
 // ----------------------------------------------------------------------------
 // 拓扑：3 个独立 485 口，每口一个 Modbus 从机实例
 //   前组 A05（4 探头）、后组 A05（4 探头）、左右 E08（2 探头）
-// 状态机：每通道独立 IDLE→SEND_REQUEST→WAIT_RESPONSE→DONE/TIMEOUT→...
+// 调度模型：**每通道一个独立 worker 线程**（非同步阻塞 executor）
+//   - 三个通道并行读取（各占一个串口，互不阻塞）
+//   - 线程内循环：read_channel()（同步阻塞 Modbus）→ publish → sleep(poll_period_ms)
+//   - executor 只跑 ROS2 回调，永不被串口阻塞
 // 发布：每路探头独立 sensor_msgs/Range topic（/sensor/ultrasonic/<probe_id>）
 // ============================================================================
 class UltrasonicDriverBase : public rclcpp::Node {
@@ -39,7 +44,13 @@ class UltrasonicDriverBase : public rclcpp::Node {
     // 子类（hw/stub）通过 configure_channels() 注册通道后，再 start_scheduler()
   }
 
-  virtual ~UltrasonicDriverBase() = default;
+  virtual ~UltrasonicDriverBase() {
+    // 停止所有 worker 线程
+    running_ = false;
+    for (auto& t : threads_) {
+      if (t.joinable()) t.join();
+    }
+  }
 
  protected:
   // 子类注册通道配置（hw 从参数读，stub 用默认）
@@ -66,11 +77,12 @@ class UltrasonicDriverBase : public rclcpp::Node {
                 channel_configs_.size(), pubs_.size());
   }
 
-  // 启动调度定时器（hw 用低速 timer，stub 也用同一套调度）
-  void start_scheduler(int timer_ms = 100) {
-    timer_ = this->create_wall_timer(
-        std::chrono::milliseconds(timer_ms),
-        std::bind(&UltrasonicDriverBase::scheduler_tick, this));
+  // 启动每通道独立 worker 线程（不再用 wall_timer）
+  void start_scheduler(int /*timer_ms*/ = 100) {
+    running_ = true;
+    for (const auto& cfg : channel_configs_) {
+      threads_.emplace_back([this, &cfg]() { worker_loop(cfg); });
+    }
   }
 
   // ---- 子类实现：读单个通道的距离值（hw 走 Modbus，stub 返回模拟值）----
@@ -91,69 +103,63 @@ class UltrasonicDriverBase : public rclcpp::Node {
         .count();
   }
 
-  // ---- 调度主循环（每 100ms tick 一次）----
-  void scheduler_tick() {
-    const int64_t now = mono_ms();
+  // ---- 单通道 worker 线程（每通道一个，互不阻塞）----
+  void worker_loop(const UsChannelConfig& cfg) {
+    while (running_) {
+      const int64_t now = mono_ms();
 
-    for (const auto& cfg : channel_configs_) {
-      auto& ctx = channel_ctxs_[cfg.name];
+      std::vector<uint16_t> regs;
+      std::string err;
+      bool ok = read_channel(cfg, regs, err);  // 同步阻塞（本线程内）
 
-      switch (ctx.state) {
-        case UsChannelState::IDLE: {
-          if (now >= ctx.poll_deadline_ms) {
-            // 发起一轮读取
-            ctx.state = UsChannelState::SEND_REQUEST;
-            ctx.send_time_ms = now;
-
-            std::vector<uint16_t> regs;
-            std::string err;
-            bool ok = read_channel(cfg, regs, err);
-
-            if (ok) {
-              // 成功：解析寄存器 → 发布 Range
-              ctx.state = UsChannelState::DONE;
-              ctx.last_done_ms = now;
-              ctx.consecutive_failures = 0;
-              if (!ctx.online) {
-                ctx.offline_recover_count++;
-                if (ctx.offline_recover_count >= offline_recovery_success_) {
-                  ctx.online = true;
-                  ctx.offline_recover_count = 0;
-                  RCLCPP_WARN(this->get_logger(), "channel %s RECOVERED", cfg.name.c_str());
-                }
-              }
-              publish_ranges(cfg, regs);
-            } else {
-              // 失败
-              ctx.state = UsChannelState::TIMEOUT;
-              ctx.consecutive_failures++;
-              RCLCPP_WARN(this->get_logger(), "channel %s read failed (%s), failures=%d",
-                          cfg.name.c_str(), err.c_str(), ctx.consecutive_failures);
-              if (ctx.consecutive_failures >= fault_threshold_ && ctx.online) {
-                ctx.online = false;
-                RCLCPP_ERROR(this->get_logger(), "channel %s OFFLINE after %d failures",
-                             cfg.name.c_str(), ctx.consecutive_failures);
-              }
-            }
-
-            // 安排下一轮
-            ctx.poll_deadline_ms = now + cfg.poll_period_ms;
-            ctx.state = UsChannelState::IDLE;
-          }
-          break;
-        }
-
-        default:
-          // 简化：同步 read_channel 已完成，状态直接回 IDLE
-          ctx.state = UsChannelState::IDLE;
-          break;
+      if (ok) {
+        handle_success(cfg, regs);
+      } else {
+        handle_failure(cfg, err);
       }
+
+      // sleep 到下一轮周期（poll_period_ms 从发起时刻起算）
+      const int64_t elapsed = mono_ms() - now;
+      const int64_t sleep_ms = static_cast<int64_t>(cfg.poll_period_ms) - elapsed;
+      if (sleep_ms > 0) {
+        // 分段 sleep，便于 running_ 及时响应退出
+        for (int64_t i = 0; i < sleep_ms && running_; i += 50) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(
+              std::min<int64_t>(50, sleep_ms - i)));
+        }
+      }
+    }
+  }
+
+  void handle_success(const UsChannelConfig& cfg, const std::vector<uint16_t>& regs) {
+    auto& ctx = channel_ctxs_[cfg.name];
+    ctx.last_done_ms = mono_ms();
+    ctx.consecutive_failures = 0;
+    if (!ctx.online) {
+      ctx.offline_recover_count++;
+      if (ctx.offline_recover_count >= offline_recovery_success_) {
+        ctx.online = true;
+        ctx.offline_recover_count = 0;
+        RCLCPP_WARN(this->get_logger(), "channel %s RECOVERED", cfg.name.c_str());
+      }
+    }
+    publish_ranges(cfg, regs);
+  }
+
+  void handle_failure(const UsChannelConfig& cfg, const std::string& err) {
+    auto& ctx = channel_ctxs_[cfg.name];
+    ctx.consecutive_failures++;
+    RCLCPP_WARN(this->get_logger(), "channel %s read failed (%s), failures=%d",
+                cfg.name.c_str(), err.c_str(), ctx.consecutive_failures);
+    if (ctx.consecutive_failures >= fault_threshold_ && ctx.online) {
+      ctx.online = false;
+      RCLCPP_ERROR(this->get_logger(), "channel %s OFFLINE after %d failures",
+                   cfg.name.c_str(), ctx.consecutive_failures);
     }
   }
 
   // ---- 解析寄存器值并发布 Range ----
   void publish_ranges(const UsChannelConfig& cfg, const std::vector<uint16_t>& regs) {
-    auto& ctx = channel_ctxs_[cfg.name];
     rclcpp::Time now = this->now();
 
     for (const auto& probe : cfg.probes) {
@@ -162,14 +168,13 @@ class UltrasonicDriverBase : public rclcpp::Node {
       uint16_t raw = regs[probe.reg_offset];
       float range_m = std::nanf("");
 
-      // 错误码判定（E08 协议）
-      // 0xFFFF=连续3次超时，0xEEEE=连续3次校验失败
-      if (raw != 0xFFFF && raw != 0xEEEE) {
+      // 错误码判定（E08/A24A 协议）
+      // 0xFFFF=连续3次超时，0xEEEE=连续3次校验失败，0xFFFD=无回波/超量程
+      // 距离值最大 4500mm(0x1194)，凡 >=0xFF00 一律判为无效
+      if (raw < 0xFF00) {
         // A05/A24A 距离单位 mm → m
         range_m = static_cast<float>(raw) / 1000.0f;
       }
-
-      ctx.latest_range_m[probe.probe_id] = range_m;
 
       // 发布 sensor_msgs/Range
       auto msg = std::make_unique<sensor_msgs::msg::Range>();
@@ -189,7 +194,8 @@ class UltrasonicDriverBase : public rclcpp::Node {
   std::vector<UsChannelConfig> channel_configs_;
   std::map<std::string, UsChannelCtx> channel_ctxs_;
   std::map<std::string, rclcpp::Publisher<sensor_msgs::msg::Range>::SharedPtr> pubs_;
-  rclcpp::TimerBase::SharedPtr timer_;
+  std::vector<std::thread> threads_;
+  std::atomic<bool> running_{false};
 };
 
 }  // namespace driver_ultrasonic
