@@ -12,6 +12,10 @@ find_package(std_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/AutoNavMode.msg"
+  "msg/AutoNavStatus.msg"
+  "msg/PerceptionDetection.msg"
+  "msg/PerceptionFrame.msg"
   "msg/ActionParams.msg"
   "msg/AlarmEvent.msg"
   "msg/AlarmLightCmd.msg"

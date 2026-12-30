@@ -335,4 +335,22 @@ def generate_launch_description():
         Node(package='service_ota_app', executable='app_ota_manager_node',
              name='app_ota_manager',
              parameters=ota_params),
+
+        # ---- 自动驾驶编排（L4 App，算法团队与底盘的解耦网关）----
+        # 算法团队只与本节点对话：/auto/cmd_vel(提议) + /auto/heartbeat(存活)
+        #   + /auto/mode_cmd(ARM/DISARM)；本节点做限幅/500ms看门狗/RC互斥后，
+        #   发 /auto/cmd_vel_safe(SRC_CLOUD) → state_mgr 仲裁 → /cmd_vel → 底盘。
+        # 默认关闭（auto_nav_enabled=false），实车算法联调时显式开启。
+        Node(package='app_auto_nav', executable='app_auto_nav_node',
+             name='app_auto_nav',
+             condition=IfCondition(
+                 os.environ.get('AUTO_NAV_ENABLED', 'false').lower() in ('1', 'true', 'on')),
+             parameters=[{
+                 'cart_id': CART_ID,
+                 'heartbeat_timeout_ms': 500,
+                 'takeover_timeout_ms': 800,   # 云端远控抢占窗口（/motion/command 800ms 内有帧 → auto 让位）
+                 'max_linear_x': 1.0,     # m/s 前向最大（实车可按场景调高）
+                 'min_linear_x': -0.5,
+                 'max_angular_z': 1.0,
+             }]),
     ])

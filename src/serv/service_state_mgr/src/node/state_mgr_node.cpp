@@ -147,6 +147,13 @@ class StateMgrNode : public rclcpp::Node {
     sub_remote_ = this->create_subscription<CmdVel>(
         remote_topic, 10,
         std::bind(&StateMgrNode::remote_callback, this, std::placeholders::_1));
+    // 自动驾驶安全帧（app_auto_nav 限幅+状态机管控后的输出）→ 仲裁（SRC_CLOUD）。
+    // 算法团队绝不直接发 /cmd_vel；本订阅是算法指令进入仲裁的唯一桥接点。
+    this->declare_parameter("auto_cmd_topic", "/auto/cmd_vel_safe");
+    const std::string auto_topic = this->get_parameter("auto_cmd_topic").as_string();
+    sub_auto_ = this->create_subscription<CmdVel>(
+        auto_topic, 10,
+        std::bind(&StateMgrNode::auto_callback, this, std::placeholders::_1));
     // 2.4G 遥控驻车按键事件（Q1200 备用1=驻车 true / START=解除驻车 false）
     this->declare_parameter("remote_parking_topic", "/remote/parking");
     const std::string remote_parking_topic =
@@ -471,6 +478,27 @@ class StateMgrNode : public rclcpp::Node {
     arbiter_.feed(f);
   }
 
+  // 自动驾驶安全帧（app_auto_nav 输出，SRC_CLOUD）：直接喂 arbiter。
+  // app_auto_nav 已做限幅/看门狗/RC 互斥，此处透传即可，不做状态门禁——
+  // 自动驾驶与云端远控同属 SRC_CLOUD，谁后到覆盖谁；RC 优先级天然更高。
+  void auto_callback(const CmdVel::SharedPtr msg) {
+    core::MotionArbiter::Frame f;
+    f.source = core::MotionArbiter::SRC_CLOUD;
+    f.linear_x = msg->linear_x;
+    f.linear_y = 0.0f;
+    f.angular_z = msg->angular_z;
+    f.enable = msg->enable;
+    f.seq = msg->seq;
+    f.expire_at_ms = msg->expire_at_ms;
+    f.control_session_id = msg->control_session_id;
+    f.note = msg->note.empty() ? "auto_nav" : msg->note;
+    f.msg_id = msg->header.msg_id;
+    f.timestamp_ms = msg->header.timestamp_ms;
+    f.protocol_version = msg->header.protocol_version;
+    f.cart_id = msg->header.cart_id;
+    arbiter_.feed(f);
+  }
+
   // 50Hz 仲裁输出：选最高优先级且未过期的来源帧透传 /cmd_vel；无有效帧则
   // 发停车兜底（确保底盘不会持续执行最后一帧指令）。
   void arbitrate_tick() {
@@ -732,6 +760,7 @@ class StateMgrNode : public rclcpp::Node {
   rclcpp::Subscription<DeviceCommand>::SharedPtr sub_device_cmd_;
   rclcpp::Subscription<MotionCommand>::SharedPtr sub_motion_;
   rclcpp::Subscription<CmdVel>::SharedPtr sub_remote_;
+  rclcpp::Subscription<CmdVel>::SharedPtr sub_auto_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_remote_parking_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr sub_remote_door_;
   rclcpp::Subscription<GpioStatus>::SharedPtr sub_gpio_status_;
