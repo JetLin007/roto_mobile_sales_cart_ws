@@ -16,6 +16,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/AutoNavStatus.msg"
   "msg/PerceptionDetection.msg"
   "msg/PerceptionFrame.msg"
+  "msg/RadarTarget.msg"
+  "msg/RadarFrame.msg"
   "msg/ActionParams.msg"
   "msg/AlarmEvent.msg"
   "msg/AlarmLightCmd.msg"
