@@ -20,13 +20,20 @@
 # 漂移，因此优先使用下面的“物理路径 + 通道号(mod 8)”稳定匹配，KERNEL== 静态
 # 映射仅作兜底。
 # 端口分配（2026-12-21 现场确认；BMS 地址 2026-12-21 真机实测为 1）：
-#   port0=底盘 STM32   port1=2.4G 遥控器   port2=语音模块1   port3=语音模块2
+#   port0=底盘 STM32        → cart_485_chassis
+#   port1=2.4G 遥控器        → cart_485_remote
+#   port2=语音模块1 (BY-E001 TTS, port2) → cart_485_audio1
+#   port3=语音模块2 (BY-E001 TTS, port3) → cart_485_audio2
 #   port4=PYLON 派能 BMS（9600 8N1 slave=1，自有 HEX-ASCII 协议，非 Modbus）
+#                           → cart_485_bms
+#   port5=逆变器（暂未调试）  → cart_485_inverter
 #   port6=ZL-GPS-012 GPS/北斗定位模块（RS485 Modbus-RTU，9600 8N1 slave=1；
 #         2026-12-28 实测：port5 无应答，模块实际接在 port6）
+#                           → cart_485_gps
 #   port7=汇控 HK-8DO-8DI 数字量 IO/门锁模块（RS485 Modbus-RTU，38400 8N1 slave=1；
 #         2026-12-28 实测，4 路门锁：通道1~4 对应遥控 A/B/C/D 门键）
-# port4 另由稳定块挂语义别名 cart_485_bms（见下）。
+#                           → cart_485_gpio
+# 所有 port0~7 均由稳定块挂语义别名（见下，RESULT 匹配）。
 # ----------------------------------------------------------------
 # 物理通道稳定别名（2026-12-22 新增，优先于下方按内核名的静态映射）
 #
@@ -48,7 +55,15 @@
 #   readlink -f /dev/cart_485_port4   # 与 cart_485_bms 指向同一 tty 设备
 # ----------------------------------------------------------------
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", SYMLINK+="cart_485_port%c", GROUP="dialout", MODE:="0660"
+# ---- Hub A 语义别名（RESULT 匹配通道号，重枚举后仍指向正确物理通道）----
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="0", SYMLINK+="cart_485_chassis", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="1", SYMLINK+="cart_485_remote",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="2", SYMLINK+="cart_485_audio1",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="3", SYMLINK+="cart_485_audio2",  GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="4", SYMLINK+="cart_485_bms"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="5", SYMLINK+="cart_485_inverter", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="6", SYMLINK+="cart_485_gps",     GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB0|*USB8|*USB16|*USB24) echo 0;; *USB1|*USB9|*USB17|*USB25) echo 1;; *USB2|*USB10|*USB18|*USB26) echo 2;; *USB3|*USB11|*USB19|*USB27) echo 3;; *USB4|*USB12|*USB20|*USB28) echo 4;; *USB5|*USB13|*USB21|*USB29) echo 5;; *USB6|*USB14|*USB22|*USB30) echo 6;; *USB7|*USB15|*USB23|*USB31) echo 7;; esac'", RESULT=="7", SYMLINK+="cart_485_gpio",    GROUP="dialout", MODE:="0660"
 
 # ---- 以下为按内核名的静态映射（保留作旧内核/第二颗 CH9344 的兜底）----
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB0",  ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port0",  GROUP="dialout", MODE:="0660"
@@ -72,6 +87,28 @@ SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB12", ATTRS{idVendor}=="1a86", ATTRS{idPro
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB13", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port13", GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB14", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port14", GROUP="dialout", MODE:="0660"
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB15", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", SYMLINK+="cart_485_port15", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# CH9344 Hub B 物理通道稳定别名（2026-12-30 新增，与 Hub A 的 PROGRAM 模式对称）
+#
+# Hub B 同样会重枚举漂移（USB8~15 → USB16~23），必须用 PROGRAM 现场算通道号。
+# Hub B 的内核编号基址偏移 +8，故 PROGRAM 的 case 直接 echo 8~15（不是 0~7），
+# 与 Hub A 的 echo 0~7 区分，避免两颗 CH9344 别名冲突。
+#
+# Hub B 物理 USB 路径（2026-12-30 实机 udevadm 确认）：
+#   /devices/platform/fc800000.usb/usb3/3-1/3-1.4/3-1.4.2/3-1.4.2:1.0
+# 即 KERNELS=="3-1.4.2"，与 Hub A 的 3-1.4.1 并列在 3-1.4 下。
+#
+# 超声波阵列（port8/9/10）语义别名：
+#   port8 = 前组 A05 一拖四（4 探头扇形朝前，Modbus-RTU 9600 slave=1）
+#   port9 = 后组 A05 一拖四（4 探头扇形朝后，Modbus-RTU 9600 slave=1）
+#   port10= E08 四合一转接模组（接口1=左 A24A，接口2=右 A24A，Modbus-RTU 9600 slave=1）
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", SYMLINK+="cart_485_port%c", GROUP="dialout", MODE:="0660"
+# 超声波语义别名（RESULT 匹配 port8/9/10，重枚举后仍指向正确物理通道）
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="8",  SYMLINK+="cart_485_us_front", GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="9",  SYMLINK+="cart_485_us_back",  GROUP="dialout", MODE:="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="10", SYMLINK+="cart_485_us_side",   GROUP="dialout", MODE:="0660"
 
 # ----------------------------------------------------------------
 # 语义别名（2026-12-21 已确认并启用）

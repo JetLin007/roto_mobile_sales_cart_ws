@@ -215,7 +215,18 @@ def generate_launch_description():
                  'request_timeout_ms': 1000,
                  'retries': 2,
              }]),
-        Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic'),
+        Node(package='driver_ultrasonic', executable='driver_ultrasonic_hw', name='driver_ultrasonic',
+             parameters=[{
+                 # 3 通道 485 口（Hub B port8/9/10，udev 稳定别名）
+                 'us_front_port': '/dev/cart_485_us_front',   # 前组 A05 一拖四（4 探头扇形朝前）
+                 'us_back_port':  '/dev/cart_485_us_back',     # 后组 A05 一拖四（4 探头扇形朝后）
+                 'us_side_port':  '/dev/cart_485_us_side',    # E08 转接模组（左/右 A24A）
+                 'modbus_timeout_ms': 500,                     # A05 读 4 探头响应可达 400ms
+                 'modbus_retries': 1,
+                 'fault_threshold': 3,                        # 连续 3 次失败判 offline
+                 'offline_recovery_success': 5,               # 连续 5 次成功恢复 online
+                 'topic_prefix': '/sensor/ultrasonic',         # 每路发布 /sensor/ultrasonic/<probe_id>
+             }]),
         # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
         # 通道1~4 对应遥控 A/B/C/D 门键；软件脉冲开锁（写1→pulse_ms→写0）
         Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio',
