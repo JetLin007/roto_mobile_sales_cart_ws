@@ -4,9 +4,16 @@
 // 分层接口裁决 D6：本文件只做 ROS 收发，寄存器→物理量换算全在 imu_core.hpp。
 //
 // 职责：
-//   - 周期通过 Modbus RTU 读 /dev/cart_485_imu（9600bps，从站 0x50）
-//     → 0x34~0x42（加速度/角速度/磁场/角度）
+//   - 周期通过 Modbus RTU 读 /dev/cart_485_imu（115200bps，从站 0x50）
+//     → 0x34~0x42（加速度/角速度/磁场/角度，15 寄存器一次读完）
 //   - 经 ImuCore 换算 → 发标准 sensor_msgs topic
+//
+// 波特率说明（方案 B）：
+//   该模块固件仅支持 Modbus 问答模式（无主动推送 0x55 帧）。为满足算法团队
+//   EKF 融合 100~200Hz 的输入要求，将串口从出厂 9600 提升到 115200，使单帧
+//   问答延迟从 ~22ms 压到 ~2ms，理论频率上限 ~160Hz。
+//   板卡侧需一次性发 `50 06 00 04 00 06 45 88`（寄存器 0x04 写 0x06=115200）
+//   并保存掉电保留；驱动侧默认 baud_rate 已同步为 115200。
 //
 // RS485 方向控制（关键）：
 //   CH9344/CH340 的 DE/RE 方向控制脚接在 DTR 上：
@@ -15,7 +22,7 @@
 //   雷达能工作是因为只收不发（被动推送）；IMU 是问答模式，必须切换方向。
 //
 // 输出 topic：
-//   /sensor/imu/data    (sensor_msgs/Imu)
+//   /sensor/imu/data    (sensor_msgs/Imu)        100Hz（EKF 融合输入）
 //   /sensor/imu/mag     (sensor_msgs/MagneticField)
 // =============================================================================
 #include "rclcpp/rclcpp.hpp"
@@ -56,9 +63,9 @@ class ImuNode : public rclcpp::Node {
   ImuNode() : Node("driver_imu") {
     this->declare_parameter("cart_id", "cart-0000001");
     this->declare_parameter("serial_port", "/dev/cart_485_imu");
-    this->declare_parameter("baud_rate", 9600);
+    this->declare_parameter("baud_rate", 115200);   // 方案B：9600→115200（板卡侧已配）
     this->declare_parameter("slave_addr", 0x50);
-    this->declare_parameter("publish_hz", 10.0);
+    this->declare_parameter("publish_hz", 100.0);   // 100Hz（EKF 融合输入）
     this->declare_parameter("frame_id", "imu_link");
 
     cart_id_ = this->get_parameter("cart_id").as_string();
@@ -177,17 +184,23 @@ class ImuNode : public rclcpp::Node {
                            "imu write short: %zd/%zu", nw, sizeof(req));
     }
 
-    // 3. 等帧发完（9600bps 下 8 字节约 8ms，留 5ms 余量）
-    ::usleep(5000);
+    // 3. 等帧发完（8N1 = 10bit/字节，按当前波特率算发送时间 + 余量）
+    //    请求帧 8 字节：9600→8.3ms，115200→0.7ms
+    const int baud = this->get_parameter("baud_rate").as_int();
+    const double req_tx_ms = (8.0 * 10.0) / baud * 1000.0;
+    ::usleep(static_cast<useconds_t>((req_tx_ms + 2.0) * 1000.0));
 
     // 4. DTR 高 = 接收方向
     set_dtr(true);
 
-    // 5. poll 等待回包（最多 200ms）
+    // 5. poll 等待回包（回包 33 字节，按波特率算接收时间 × 5 倍余量）
+    //    9600→34ms→170ms，115200→2.9ms→15ms
+    const double rx_tx_ms = (33.0 * 10.0) / baud * 1000.0;
+    const int rx_timeout_ms = static_cast<int>(rx_tx_ms * 5.0);
     struct pollfd pfd {};
     pfd.fd = fd_;
     pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, 200);
+    const int pr = ::poll(&pfd, 1, rx_timeout_ms);
     if (pr <= 0) {
       // 超时或错误，无回包
       return raw;

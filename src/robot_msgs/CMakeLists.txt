@@ -18,6 +18,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PerceptionFrame.msg"
   "msg/RadarTarget.msg"
   "msg/RadarFrame.msg"
+  "msg/RtkStatus.msg"
   "msg/ActionParams.msg"
   "msg/AlarmEvent.msg"
   "msg/AlarmLightCmd.msg"

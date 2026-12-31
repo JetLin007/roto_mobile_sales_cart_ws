@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematron="http://download.ros.org/schema/package_format3.xsd"?>
+<package format="3">
+  <name>driver_rtk</name>
+  <version>0.1.0</version>
+  <description>[L2-HAL] YXT-982V7 RTK 定位定向板卡驱动：NMEA-0183 解析，输出 /rtk/fix(NavSatFix) /rtk/heading(Imu) /rtk/status(RtkStatus)</description>
+  <maintainer email="roto@example.com">roto</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>robot_msgs</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -231,15 +231,17 @@ def generate_launch_description():
                  'offline_recovery_success': 5,               # 连续 5 次成功恢复 online
                  'topic_prefix': '/sensor/ultrasonic',         # 每路发布 /sensor/ultrasonic/<probe_id>
              }]),
-        # IMU：维特 HWT901B-485，RS485 9600 8N1 从站 0x50，Modbus 问答模式
+        # IMU：维特 HWT901B-485，RS485 115200 8N1 从站 0x50，Modbus 问答模式
         # 发布 /sensor/imu/data (sensor_msgs/Imu) + /sensor/imu/mag (MagneticField)
         # DTR 方向控制：发请求帧前拉低 DTR(发送方向)，发完拉高 DTR(接收方向)
         Node(package='driver_imu', executable='imu_node', name='driver_imu',
              parameters=[{
                  'serial_port': '/dev/cart_485_imu',   # Hub B port12，udev 语义别名
-                 'baud_rate': 9600,
+                 # 方案B：板卡侧已配为 115200（寄存器0x04写0x06），驱动同步；
+                 # 100Hz 满足算法团队 EKF 融合输入要求（文档要求 100~200Hz）
+                 'baud_rate': 115200,
                  'slave_addr': 0x50,
-                 'publish_hz': 10.0,
+                 'publish_hz': 100.0,
                  'frame_id': 'imu_link',
                  'cart_id': CART_ID,
              }]),
@@ -251,6 +253,18 @@ def generate_launch_description():
                  'baud_rate': 115200,
                  'radar_frame': 'front_radar',
                  'read_hz': 50.0,
+                 'cart_id': CART_ID,
+             }]),
+        # RTK 定位定向板卡：YXT-982V7，UART1 接 RS485 115200 8N1，NMEA-0183 主动推送
+        # 发布 /rtk/fix (NavSatFix) + /rtk/heading (Imu 双天线真航向) + /rtk/status (RtkStatus)
+        # 数据仅供算法团队（roto-algo 容器）订阅，不上云、不进云端 state/report.location
+        Node(package='driver_rtk', executable='rtk_node', name='driver_rtk',
+             parameters=[{
+                 'serial_port': '/dev/cart_485_rtk',    # Hub B port13，udev 语义别名
+                 'baud_rate': 115200,
+                 'frame_id': 'rtk_link',
+                 'publish_hz': 10.0,
+                 'configure_on_startup': True,          # 启动下发 LOG COM1 GGA/RMC/HDT ONTIME 1
                  'cart_id': CART_ID,
              }]),
         # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
