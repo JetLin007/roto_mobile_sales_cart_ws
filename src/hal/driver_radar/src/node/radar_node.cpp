@@ -3,21 +3,21 @@
 // -----------------------------------------------------------------------------
 // 分层接口裁决 D6：本文件只做 ROS 收发，COM 帧解析全在 radar_core.hpp。
 //
-// 职责（骨架版）：
-//   - 从 /dev/cart_485_port11（115200bps，COM 口）读雷达主动推送的字节流
-//   - 用 radar_core 切帧（AA AA ... 55 55）+ 按帧ID 0x60A/0x60B 解析目标
-//   - 发布到 /sensor/radar/targets (RadarFrame)
-//
-// 串口接入位置（后续填）：
-//   - read_stream() 里读真实串口字节流；当前骨架 stub，先把解析链与 topic 跑通。
+// 职责：
+//   - 打开 /dev/cart_485_radar（115200bps，COM 口，雷达主动推送）
+//   - 持续 poll+read 字节流，累积到 rx_buf_
+//   - 用 radar_core::find_frame_len 切帧（AA AA ... 55 55）
+//   - 按帧ID 0x60A（列表头）/0x60B（单目标）解析
+//   - 收齐一帧目标则发布到 /sensor/radar/targets (RadarFrame)
 // =============================================================================
 #include "rclcpp/rclcpp.hpp"
 #include "driver_radar/radar_core.hpp"
+#include "driver_radar/radar_serial.hpp"
 
 #include "robot_msgs/msg/radar_frame.hpp"
 #include "robot_msgs/msg/radar_target.hpp"
 
-#include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,10 +30,10 @@ class RadarNode : public rclcpp::Node {
  public:
   RadarNode() : Node("driver_radar") {
     this->declare_parameter("cart_id", "cart-0000001");
-    this->declare_parameter("serial_port", "/dev/cart_485_port11");
+    this->declare_parameter("serial_port", "/dev/cart_485_radar");
     this->declare_parameter("baud_rate", 115200);
     this->declare_parameter("radar_frame", "front_radar");
-    this->declare_parameter("poll_hz", 20.0);
+    this->declare_parameter("read_hz", 50.0);  // poll 频率
 
     cart_id_ = this->get_parameter("cart_id").as_string();
     radar_frame_id_ = this->get_parameter("radar_frame").as_string();
@@ -41,39 +41,60 @@ class RadarNode : public rclcpp::Node {
     // ---- 发布 ----
     pub_targets_ = this->create_publisher<RadarFrame>("/sensor/radar/targets", 10);
 
-    // ---- 周期读串口（默认 20Hz）----
-    double hz = std::max(1.0, this->get_parameter("poll_hz").as_double());
+    // ---- 打开串口 ----
+    core::RadarSerialConfig cfg;
+    cfg.port = this->get_parameter("serial_port").as_string();
+    cfg.baudrate = static_cast<uint32_t>(this->get_parameter("baud_rate").as_int());
+    cfg.poll_timeout_ms = 20;  // 20ms poll，配合 50Hz read tick
+    serial_ = std::make_unique<core::RadarSerial>(cfg);
+    std::string err;
+    if (!serial_->open(&err)) {
+      RCLCPP_ERROR(this->get_logger(), "radar serial open FAILED: %s", err.c_str());
+    } else {
+      RCLCPP_INFO(this->get_logger(),
+                  "driver_radar started: port=%s baud=%d frame=%s",
+                  cfg.port.c_str(), cfg.baudrate, radar_frame_id_.c_str());
+    }
+
+    // ---- 周期 poll+read ----
+    double hz = std::max(1.0, this->get_parameter("read_hz").as_double());
     timer_ = this->create_wall_timer(
         std::chrono::milliseconds(static_cast<int>(1000.0 / hz)),
         std::bind(&RadarNode::read_tick, this));
-
-    RCLCPP_INFO(this->get_logger(),
-                "driver_radar started (skeleton): port=%s baud=%d frame=%s",
-                this->get_parameter("serial_port").as_string().c_str(),
-                this->get_parameter("baud_rate").as_int(),
-                radar_frame_id_.c_str());
   }
 
  private:
-  // ---- 真实串口读取占位（骨架返回空字节流）----
-  std::vector<uint8_t> read_stream() {
-    // TODO(hal): 从 /dev/cart_485_port11 读字节，按 radar_core::find_frame_len 切帧
-    return {};  // 骨架：无数据
-  }
-
   void read_tick() {
-    auto bytes = read_stream();
-    if (bytes.empty()) return;
+    if (!serial_ || !serial_->is_open()) return;
 
-    // 按完整帧切分（骨架阶段无真实字节，这里只演示解析调用链）
+    // 1. 非阻塞读一批字节
+    std::vector<uint8_t> chunk;
+    std::string err;
+    if (!serial_->read_some(chunk, &err)) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                           "radar read error: %s", err.c_str());
+      return;
+    }
+    if (chunk.empty()) return;
+
+    // 2. 累积到接收缓冲
+    rx_buf_.insert(rx_buf_.end(), chunk.begin(), chunk.end());
+
+    // 3. 从缓冲开头找完整帧
     size_t i = 0;
-    while (i + 14 <= bytes.size()) {
-      const uint8_t* f = bytes.data() + i;
-      size_t flen = core::find_frame_len(f, bytes.size() - i);
-      if (flen == 0) { ++i; continue; }
+    while (i < rx_buf_.size()) {
+      // 快速找帧头：不是 AA AA 就丢弃该字节（抗噪声）
+      if (i + 1 < rx_buf_.size() && rx_buf_[i] != 0xAA) {
+        ++i;
+        continue;
+      }
+      size_t flen = core::find_frame_len(rx_buf_.data() + i, rx_buf_.size() - i);
+      if (flen == 0) break;  // 不完整，等下次累积
 
+      const uint8_t* f = rx_buf_.data() + i;
       uint16_t fid = core::frame_id_of(f);
       const uint8_t* data = core::frame_data_of(f);
+
       if (fid == core::FRAME_ID_TARGET_LIST) {
         uint8_t nobj = 0; uint16_t mcnt = 0;
         core::parse_list_header(data, nobj, mcnt);
@@ -91,13 +112,23 @@ class RadarNode : public rclcpp::Node {
         rt.rcs_db = t.rcs_db;
         rt.dyn_prop = t.dyn_prop;
         targets_.push_back(rt);
-        // 收齐一帧目标则发布
-        if (targets_.size() >= pending_count_ && pending_count_ > 0) {
+        // 收齐一帧目标则发布（0x60A 说有 N 个，收到 N 个 0x60B）
+        if (pending_count_ > 0 && targets_.size() >= pending_count_) {
           publish_frame();
           pending_count_ = 0;
         }
       }
       i += flen;
+    }
+
+    // 4. 清理已消费的字节（保留尚未处理的尾部）
+    if (i > 0) rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + i);
+
+    // 防止缓冲无限增长（异常情况下）
+    if (rx_buf_.size() > 4096) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                           "radar rx_buf overflow, dropping");
+      rx_buf_.clear();
     }
   }
 
@@ -117,9 +148,11 @@ class RadarNode : public rclcpp::Node {
   // ---- 状态 ----
   std::string cart_id_;
   std::string radar_frame_id_;
-  uint8_t pending_count_{0};
+  std::unique_ptr<core::RadarSerial> serial_;
+  std::vector<uint8_t> rx_buf_;          // 接收缓冲（跨 tick 累积）
+  uint8_t pending_count_{0};              // 0x60A 声明的本帧目标数
   uint16_t meas_count_{0};
-  std::vector<RadarTarget> targets_;
+  std::vector<RadarTarget> targets_;     // 本帧已收到的目标
   std::atomic<uint64_t> seq_{0};
 
   // ---- ROS 句柄 ----
