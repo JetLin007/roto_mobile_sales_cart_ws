@@ -228,23 +228,31 @@ inline RmcMotion ParseRmc(const std::string& s) {
   return m;
 }
 
-// ---- 解析 HDT ----
-// $GPHDT,ttt.t,T*HH
+// ---- 解析航向（HDT / THS 兼容）----
+//   HDT: $GPHDT,ttt.t,T*HH        （field1=heading, field2='T'）
+//   THS: $GBTHS,heading,status*HH （field1=heading, field2=A=有效/V=无效）
 inline RtkHeading ParseHdt(const std::string& s) {
   RtkHeading h;
-  h.heading_deg = ToFloat(Field(s, 1));
+  const std::string hdg = Field(s, 1);
+  if (hdg.empty()) return h;            // 无航向数据（未定位）→ invalid
+  // THS 的 field2 为状态：V → 无效；HDT 的 field2 恒为 'T'，不受影响
+  const std::string st = Field(s, 2);
+  if (st == "V") return h;
+  h.heading_deg = ToFloat(hdg);
   h.valid = true;
   return h;
 }
 
 // ---- 顶层分发：喂入一条完整且 checksum 已校验的句子，返回其类型 ----
 // 由调用方决定是否更新对应成员。这里仅做路由判断，不存状态。
+// 注意：真机 YXT-982V7 航向语句为 $GBTHS（True Heading + Status），
+//       去 talker 后是 "THS"，不是 "HDT"；两者都要认（不同板卡固件叫法不一）。
 enum class SentenceType { kGga, kRmc, kHdt, kOther };
 inline SentenceType RouteType(const std::string& sentence) {
   const std::string key = SentenceKey(sentence);
   if (key == "GGA") return SentenceType::kGga;
   if (key == "RMC") return SentenceType::kRmc;
-  if (key == "HDT") return SentenceType::kHdt;
+  if (key == "HDT" || key == "THS") return SentenceType::kHdt;
   return SentenceType::kOther;
 }
 

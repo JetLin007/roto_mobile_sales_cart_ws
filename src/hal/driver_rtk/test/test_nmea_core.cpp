@@ -100,6 +100,28 @@ TEST(NmeaCore, ParseHdt) {
   EXPECT_NEAR(h.heading_deg, 123.45f, 1e-3);
 }
 
+// 真机 YXT-982V7 航向语句为 $GBTHS（True Heading + Status），去 talker 后是 "THS"
+TEST(NmeaCore, ParseThsValid) {
+  // $GBTHS,45.6,A*xx  (A=航向有效)
+  const std::string body = "GBTHS,45.6,A*xx";
+  uint8_t x = 0; for (char c : body) x ^= static_cast<uint8_t>(c);
+  const std::string s = "$" + body + "*" + [&] { char h[8]; snprintf(h,8,"%02X",x); return std::string(h); }();
+  ASSERT_EQ(RouteType(s), SentenceType::kHdt);   // THS 也路由到 kHdt
+  auto h = ParseHdt(s);
+  EXPECT_TRUE(h.valid);
+  EXPECT_NEAR(h.heading_deg, 45.6f, 1e-3);
+}
+
+// 真机未定位时输出 $GBTHS,,V → 必须判无效，避免发出 heading=0 的假航向
+TEST(NmeaCore, ParseThsInvalidWhenNoFix) {
+  const std::string body = "GBTHS,,V*xx";
+  uint8_t x = 0; for (char c : body) x ^= static_cast<uint8_t>(c);
+  const std::string s = "$" + body + "*" + [&] { char h[8]; snprintf(h,8,"%02X",x); return std::string(h); }();
+  ASSERT_EQ(RouteType(s), SentenceType::kHdt);
+  auto h = ParseHdt(s);
+  EXPECT_FALSE(h.valid);                          // 空 heading + V 状态 → invalid
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
