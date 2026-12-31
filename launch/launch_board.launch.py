@@ -199,6 +199,10 @@ def generate_launch_description():
                               description='是否启动 UHF RFID 读写器驱动 driver_rfid（默认 auto：TCP 192.168.2.190:6000 优先，回退 /dev/ttyUSB10 115200 RS232；可用 RFID_TRANSPORT/RFID_TCP_*/RFID_BAUDRATE 覆盖）'),
         DeclareLaunchArgument('rfid_serial_port', default_value='/dev/ttyUSB10',
                               description='UHF RFID 读写器 RS232 串口（RK3588 当前枚举为 ttyUSB10）'),
+        DeclareLaunchArgument('auto_nav_enabled',
+                              default_value=os.environ.get('AUTO_NAV_ENABLED', 'false'),
+                              description='是否启动 app_auto_nav 自动驾驶编排节点（默认 false 关闭；'
+                                          '实车算法联调时设 AUTO_NAV_ENABLED=true 开启）'),
         DeclareLaunchArgument('bms_enabled', default_value='true',
                               description='是否启动 PYLON BMS 驱动 driver_bms（/dev/cart_485_port4 9600 slave=1；'
                                           '串口故障时发固定健康兜底数据 + BMS_LINK_DOWN 告警，不阻塞 state_mgr 自检）'),
@@ -226,6 +230,28 @@ def generate_launch_description():
                  'fault_threshold': 3,                        # 连续 3 次失败判 offline
                  'offline_recovery_success': 5,               # 连续 5 次成功恢复 online
                  'topic_prefix': '/sensor/ultrasonic',         # 每路发布 /sensor/ultrasonic/<probe_id>
+             }]),
+        # IMU：维特 HWT901B-485，RS485 9600 8N1 从站 0x50，Modbus 问答模式
+        # 发布 /sensor/imu/data (sensor_msgs/Imu) + /sensor/imu/mag (MagneticField)
+        # DTR 方向控制：发请求帧前拉低 DTR(发送方向)，发完拉高 DTR(接收方向)
+        Node(package='driver_imu', executable='imu_node', name='driver_imu',
+             parameters=[{
+                 'serial_port': '/dev/cart_485_imu',   # Hub B port12，udev 语义别名
+                 'baud_rate': 9600,
+                 'slave_addr': 0x50,
+                 'publish_hz': 10.0,
+                 'frame_id': 'imu_link',
+                 'cart_id': CART_ID,
+             }]),
+        # 毫米波雷达：SR71/AFM711，RS485 115200 8N1，COM 主动推送模式（AA AA...55 55）
+        # 发布 /sensor/radar/targets (robot_msgs/RadarFrame)
+        Node(package='driver_radar', executable='radar_node', name='driver_radar',
+             parameters=[{
+                 'serial_port': '/dev/cart_485_radar',  # Hub B port11，udev 语义别名
+                 'baud_rate': 115200,
+                 'radar_frame': 'front_radar',
+                 'read_hz': 50.0,
+                 'cart_id': CART_ID,
              }]),
         # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
         # 通道1~4 对应遥控 A/B/C/D 门键；软件脉冲开锁（写1→pulse_ms→写0）
@@ -343,8 +369,7 @@ def generate_launch_description():
         # 默认关闭（auto_nav_enabled=false），实车算法联调时显式开启。
         Node(package='app_auto_nav', executable='app_auto_nav_node',
              name='app_auto_nav',
-             condition=IfCondition(
-                 os.environ.get('AUTO_NAV_ENABLED', 'false').lower() in ('1', 'true', 'on')),
+             condition=IfCondition(LaunchConfiguration('auto_nav_enabled')),
              parameters=[{
                  'cart_id': CART_ID,
                  'heartbeat_timeout_ms': 500,
