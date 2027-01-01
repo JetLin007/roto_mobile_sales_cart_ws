@@ -4,14 +4,16 @@
 // 分层接口裁决 D6：本文件只做串口收发 + topic 发布；NMEA 切行/checksum/字段
 // 换算全在 nmea_core.hpp（纯逻辑，可 gtest）。
 //
-// 物理链路：UART1(TXD/RXD) 经 CH9344 485 接 RK，/dev/cart_485_rtk（port13）。
-//   - 常态：板卡主动推送 NMEA，驱动只收不发（DTR 默认拉高=接收方向）。
-//   - 启动时：经 RXD 下发 LOG 命令配置输出语句（需 DTR 拉低=发送方向，发完拉高）。
+// 物理链路：UART1(TXD/RXD) 经 USB-TTL（CH340/CH9102）接 RK，/dev/cart_ttl_rtk。
+//   - 2027-01-01 起：板卡为 TTL 电平，改用 USB-TTL 直连（全双工，无需 DTR 方向控制）。
+//   - 常态：板卡主动推送 NMEA，驱动只收不发。
+//   - 启动时：经 RXD 下发 LOG 命令配置输出语句（USB-TTL 全双工，直接写即可）。
 //
 // 输出 topic（交付给算法团队 / roto-algo 容器订阅）：
-//   /rtk/fix     (sensor_msgs/NavSatFix)  经纬度/高程/协方差
-//   /rtk/heading (sensor_msgs/Imu)        双天线真航向(orientation.z=yaw) + 速度
-//   /rtk/status  (robot_msgs/RtkStatus)   fix_quality/卫星数/HDOP/差分龄期/基站ID
+//   /sensor/rtk/fix    (sensor_msgs/NavSatFix)  经纬度/高程/协方差（标准 ROS 定位接口）
+//   /sensor/rtk/geo    (robot_msgs/GeoLocation) 位置+双天线航向+地速+卫星数+HDOP（EKF 统一地理状态输入）
+//   /sensor/rtk/status (robot_msgs/RtkStatus)   fix_quality/卫星数/HDOP/差分龄期/基站ID
+//   /rtk/heading       (sensor_msgs/Imu)       双天线真航向(orientation.z=yaw)，保留供调试
 // =============================================================================
 #include "rclcpp/rclcpp.hpp"
 #include "driver_rtk/nmea_core.hpp"
@@ -20,6 +22,7 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/nav_sat_status.hpp"
 #include "robot_msgs/msg/rtk_status.hpp"
+#include "robot_msgs/msg/geo_location.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -36,6 +39,7 @@ using sensor_msgs::msg::NavSatFix;
 using sensor_msgs::msg::NavSatStatus;
 using sensor_msgs::msg::Imu;
 using robot_msgs::msg::RtkStatus;
+using robot_msgs::msg::GeoLocation;
 namespace core = driver_rtk::core;
 
 static speed_t baud_to_speed(int baud) {
@@ -54,18 +58,20 @@ class RtkNode : public rclcpp::Node {
  public:
   RtkNode() : Node("driver_rtk") {
     this->declare_parameter("cart_id", "cart-0000001");
-    this->declare_parameter("serial_port", "/dev/cart_485_rtk");
+    this->declare_parameter("serial_port", "/dev/cart_ttl_rtk");  // USB-TTL 直连
     this->declare_parameter("baud_rate", 115200);
     this->declare_parameter("frame_id", "rtk_link");
     this->declare_parameter("publish_hz", 10.0);
     this->declare_parameter("configure_on_startup", true);  // 启动下发 LOG 命令
     this->declare_parameter("read_hz", 20.0);                 // 串口读循环频率上限
+    this->declare_parameter("use_dtr_direction", false);      // USB-TTL 全双工，默认关闭 DTR 方向控制
 
     frame_id_ = this->get_parameter("frame_id").as_string();
 
-    pub_fix_ = this->create_publisher<NavSatFix>("/rtk/fix", 10);
-    pub_head_ = this->create_publisher<Imu>("/rtk/heading", 10);
-    pub_status_ = this->create_publisher<RtkStatus>("/rtk/status", 10);
+    pub_fix_ = this->create_publisher<NavSatFix>("/sensor/rtk/fix", 10);
+    pub_geo_ = this->create_publisher<GeoLocation>("/sensor/rtk/geo", 10);
+    pub_status_ = this->create_publisher<RtkStatus>("/sensor/rtk/status", 10);
+    pub_head_ = this->create_publisher<Imu>("/rtk/heading", 10);  // 调试用，保留原 topic
 
     std::string err;
     if (!open_serial(&err)) {
@@ -125,8 +131,11 @@ class RtkNode : public rclcpp::Node {
     tcsetattr(fd_, TCSANOW, &tio);
     tcflush(fd_, TCIOFLUSH);
 
-    // 初始 DTR 高 = 接收方向
-    set_dtr(true);
+    // DTR 方向控制：仅 RS485 转接时需要（USB-TTL 全双工不需要）
+    use_dtr_ = this->get_parameter("use_dtr_direction").as_bool();
+    if (use_dtr_) {
+      set_dtr(true);  // 初始 DTR 高 = 接收方向
+    }
     return true;
   }
 
@@ -150,9 +159,10 @@ class RtkNode : public rclcpp::Node {
       "LOG COM1 GPHDT ONTIME 1",
     };
     for (const auto& c : cmds) {
-      // DTR 低 = 发送方向
-      set_dtr(false);
-      tcflush(fd_, TCIOFLUSH);
+      if (use_dtr_) {
+        set_dtr(false);  // DTR 低 = 发送方向
+        tcflush(fd_, TCIOFLUSH);
+      }
       const std::string line = c + "\r\n";
       ssize_t nw = ::write(fd_, line.data(), line.size());
       if (nw != (ssize_t)line.size()) {
@@ -160,7 +170,9 @@ class RtkNode : public rclcpp::Node {
       }
       tcdrain(fd_);
       ::usleep(20000);  // 20ms 间隔，给板卡处理时间
-      set_dtr(true);    // 切回接收方向
+      if (use_dtr_) {
+        set_dtr(true);  // 切回接收方向
+      }
     }
     RCLCPP_INFO(this->get_logger(), "rtk LOG config sent (GGA/RMC/HDT 1Hz)");
   }
@@ -194,12 +206,16 @@ class RtkNode : public rclcpp::Node {
     switch (core::RouteType(line)) {
       case core::SentenceType::kGga: {
         auto f = core::ParseGga(line);
-        if (f.valid) PublishFix(f);
+        // 即使未定位（valid=false，lat/lon 空）也发布状态帧，让算法知道板卡在线
+        PublishFix(f);
         break;
       }
       case core::SentenceType::kRmc: {
         auto m = core::ParseRmc(line);
-        if (m.valid) PublishHeading(m, last_heading_);
+        if (m.valid) {
+          last_rmc_ = m;  // 供 PublishFix 填充 GeoLocation 的 speed/航迹向
+          PublishHeading(m, last_heading_);
+        }
         break;
       }
       case core::SentenceType::kHdt: {
@@ -256,6 +272,24 @@ class RtkNode : public rclcpp::Node {
     st.base_station_id = f.base_station_id;
     st.solution_ok = (f.quality != core::FixQuality::kInvalid);
     pub_status_->publish(st);
+
+    // ---- 发布 /sensor/rtk/geo (GeoLocation)：EKF 统一地理状态输入 ----
+    // 位置来自本帧 GGA；航向优先用双天线 HDT（last_heading_），回退 RMC 航迹向；速度来自 RMC。
+    GeoLocation geo;
+    geo.valid = (f.quality != core::FixQuality::kInvalid);
+    geo.latitude = f.latitude_deg;
+    geo.longitude = f.longitude_deg;
+    geo.altitude_m = f.altitude_m;
+    if (last_heading_.valid) {
+      geo.heading_deg = last_heading_.heading_deg;
+    } else if (last_rmc_.valid) {
+      geo.heading_deg = last_rmc_.course_deg;
+    }
+    geo.speed_mps = last_rmc_.valid ? last_rmc_.speed_mps : 0.0f;
+    geo.satellites = f.satellites;
+    geo.hdop = f.hdop;
+    geo.vdop = 0.0f;  // GGA 无 VDOP 字段，置 0（如需可后期解析 GST）
+    pub_geo_->publish(geo);
   }
 
   // ---- 发布 /rtk/heading (Imu，orientation.z = yaw) ----
@@ -277,6 +311,7 @@ class RtkNode : public rclcpp::Node {
   // ---- 状态 ----
   std::string frame_id_;
   int fd_{-1};
+  bool use_dtr_{false};
   std::atomic<bool> running_{false};
   std::thread read_thread_;
   core::NmeaLineBuffer line_buf_;
@@ -284,6 +319,7 @@ class RtkNode : public rclcpp::Node {
   core::RtkHeading last_heading_;
 
   rclcpp::Publisher<NavSatFix>::SharedPtr pub_fix_;
+  rclcpp::Publisher<GeoLocation>::SharedPtr pub_geo_;
   rclcpp::Publisher<Imu>::SharedPtr pub_head_;
   rclcpp::Publisher<RtkStatus>::SharedPtr pub_status_;
 };

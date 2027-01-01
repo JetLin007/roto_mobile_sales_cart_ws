@@ -115,7 +115,9 @@ SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVend
 SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="12", SYMLINK+="cart_485_imu",    GROUP="dialout", MODE:="0660"
 # RTK 定位定向板卡 YXT-982V7（port13，UART1 接 485，NMEA-0183 主动推送，115200 8N1）
 # 数据格式 NMEA-0183 + Unicore，20Hz 更新率；启动时经本路 RXD 下发 LOG 命令配置输出语句
-SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="13", SYMLINK+="cart_485_rtk",   GROUP="dialout", MODE:="0660"
+# 2027-01-01 变更：板卡为 TTL 电平，改用 USB-TTL 直连（CH340/CH9102，VID=1a86 PID=7523）
+# 原 485 别名保留注释备查，实际启用 USB-TTL 按物理路径绑定
+# SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", PROGRAM="/bin/sh -c 'case %k in *USB8|*USB16|*USB24|*USB32) echo 8;; *USB9|*USB17|*USB25|*USB33) echo 9;; *USB10|*USB18|*USB26|*USB34) echo 10;; *USB11|*USB19|*USB27|*USB35) echo 11;; *USB12|*USB20|*USB28|*USB36) echo 12;; *USB13|*USB21|*USB29|*USB37) echo 13;; *USB14|*USB22|*USB30|*USB38) echo 14;; *USB15|*USB23|*USB31|*USB39) echo 15;; esac'", RESULT=="13", SYMLINK+="cart_485_rtk",   GROUP="dialout", MODE:="0660"
 
 # ----------------------------------------------------------------
 # 语义别名（2026-12-21 已确认并启用）
@@ -145,6 +147,14 @@ SUBSYSTEM=="tty", KERNEL=="ttyCH9344USB[0-9]*", KERNELS=="3-1.4.2", ATTRS{idVend
 # %n 让多台同型号自动绑 cart_ttl_coffee0 / cart_ttl_coffee1 / ...
 # ----------------------------------------------------------------
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="cart_ttl_coffee%n", GROUP="dialout", MODE:="0660"
+
+# ----------------------------------------------------------------
+# RTK 定位定向板卡 USB-TTL（YXT-982V7，TTL 电平）
+# 2027-01-01 起：板卡为 TTL 单端电平，不能直连 RS485，改用 USB-TTL 直连。
+# 实测设备：ttyACM0，VID=1a86 PID=55d3（WCH CH34x CDC ACM），物理路径 3-1.4.3
+# 按 VID/PID + 物理路径精确绑定，重枚举后别名不漂移。
+# ----------------------------------------------------------------
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", KERNELS=="3-1.4.3", SYMLINK+="cart_ttl_rtk", GROUP="dialout", MODE:="0660"
 
 # ----------------------------------------------------------------
 # RK3588 原生 UART — 给 GPS/RTK/超声波预留

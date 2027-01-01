@@ -255,16 +255,17 @@ def generate_launch_description():
                  'read_hz': 50.0,
                  'cart_id': CART_ID,
              }]),
-        # RTK 定位定向板卡：YXT-982V7，UART1 接 RS485 115200 8N1，NMEA-0183 主动推送
-        # 发布 /rtk/fix (NavSatFix) + /rtk/heading (Imu 双天线真航向) + /rtk/status (RtkStatus)
+        # RTK 定位定向板卡：YXT-982V7，UART1 经 USB-TTL 直连（TTL 电平），115200 8N1
+        # 发布 /sensor/rtk/fix (NavSatFix) + /sensor/rtk/geo (GeoLocation) + /sensor/rtk/status (RtkStatus)
         # 数据仅供算法团队（roto-algo 容器）订阅，不上云、不进云端 state/report.location
         Node(package='driver_rtk', executable='rtk_node', name='driver_rtk',
              parameters=[{
-                 'serial_port': '/dev/cart_485_rtk',    # Hub B port13，udev 语义别名
+                 'serial_port': '/dev/cart_ttl_rtk',   # USB-TTL 直连，udev 语义别名
                  'baud_rate': 115200,
                  'frame_id': 'rtk_link',
                  'publish_hz': 10.0,
                  'configure_on_startup': True,          # 启动下发 LOG COM1 GGA/RMC/HDT ONTIME 1
+                 'use_dtr_direction': False,            # USB-TTL 全双工，无需 DTR 方向控制
                  'cart_id': CART_ID,
              }]),
         # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
