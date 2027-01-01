@@ -171,3 +171,22 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", KERNELS=="3
 # 对所有 CH9344（VID=1a86 PID=55d9）生效
 # ----------------------------------------------------------------
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d9", ATTR{power/control}="on"
+
+# ----------------------------------------------------------------
+# Orbbec Gemini 335 深度相机（前/后，OrbbecSDK_ROS2 驱动）
+# 实测 VID=2bc5 PID=0800，固件 1.8.10
+# 物理端口绑定，区分前/后相机（当前仅前相机 3-1.4.6，后相机预留）
+# 权限放宽到 video 组，避免生产容器无 root 访问 USB 失败
+# ----------------------------------------------------------------
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="0800", KERNELS=="3-1.4.6", MODE:="0666", GROUP:="video", SYMLINK+="camera_front_gemini335"
+# 后相机（预留，待插上后确认物理端口再启用）
+# SUBSYSTEMS=="usb", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="0800", KERNELS=="3-1.4.x", MODE:="0666", GROUP:="video", SYMLINK+="camera_back_gemini335"
+
+# ----------------------------------------------------------------
+# 鱼眼相机（左右各一，UVC 免驱，用于两侧避障 + 手势识别）
+# 实测 VID=05a3 PID=9230，序列号均为 LRCP_V1080P（两台相同，只能靠物理端口区分）
+# 当前实测：3-1.4.4 为其中一台；另一台物理端口待实测确认
+# ----------------------------------------------------------------
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="05a3", ATTRS{idProduct}=="9230", KERNELS=="3-1.4.4", MODE:="0666", GROUP:="video", SYMLINK+="camera_fisheye_left"
+# 鱼眼右相机：物理端口 3-1.4.5（已实测确认）
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="05a3", ATTRS{idProduct}=="9230", KERNELS=="3-1.4.5", MODE:="0666", GROUP:="video", SYMLINK+="camera_fisheye_right"

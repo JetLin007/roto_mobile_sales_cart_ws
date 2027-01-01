@@ -13,7 +13,9 @@ from launch import LaunchDescription
 from launch.conditions import IfCondition
 from launch_ros.actions import Node
 from launch.substitutions import LaunchConfiguration
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from ament_index_python.packages import get_package_share_directory
 
 # OTA 共享目录 (宿主挂载 -v /opt/roto_ws:/opt/roto_ws)
 OTA_DIR   = "/opt/roto_ws/data/ota"
@@ -209,6 +211,10 @@ def generate_launch_description():
         DeclareLaunchArgument('bms_serial_port', default_value='/dev/cart_485_port4',
                               description='PYLON 派能 BMS 的 RS485 串口（udev 按物理 USB 口 3-1.4 + 通道4 生成稳定别名；'
                                           'cart_485_port4 与语义别名 cart_485_bms 等价，不随 ttyCH9344USB 编号漂移）'),
+        DeclareLaunchArgument('front_camera_enabled',
+                              default_value=os.environ.get('FRONT_CAMERA_ENABLED', 'true'),
+                              description='是否启动 Orbbec Gemini335 前深度相机（默认 true；'
+                                          '发布 /camera_front/color/image_raw + /camera_front/depth/image_rect_raw + 点云）'),
         # ---- HAL 层（真实硬件，hw 版本）----
         Node(package='driver_gps', executable='driver_gps_hw', name='driver_gps',
              parameters=[{
@@ -268,6 +274,35 @@ def generate_launch_description():
                  'use_dtr_direction': False,            # USB-TTL 全双工，无需 DTR 方向控制
                  'cart_id': CART_ID,
              }]),
+        # Orbbec Gemini 335 前深度相机：USB 2bc5:0800，物理端口 3-1.4.6
+        # 发布 /camera_front/color/image_raw + /camera_front/depth/image_rect_raw + 点云
+        # 算法团队（roto-algo 容器）订阅 RGB/深度/点云做避障与导航
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(get_package_share_directory('orbbec_camera'),
+                             'launch', 'gemini_330_series.launch.py')),
+            launch_arguments={
+                'camera_name': 'camera_front',        # namespace → /camera_front/*
+                'serial_number': '',                 # 单相机留空自动枚举
+                'device_num': '1',
+                'enable_color': 'true',
+                'enable_depth': 'true',
+                'enable_point_cloud': 'true',
+                'enable_colored_point_cloud': 'false',
+                'cloud_frame_id': 'camera_front_link',
+                'depth_registration': 'false',       # 深度不与 RGB 对齐（省 CPU，算法侧按需对齐）
+                'color_width': '640',
+                'color_height': '480',
+                'color_fps': '30',
+                'depth_width': '640',
+                'depth_height': '480',
+                'depth_fps': '30',
+                'enable_laser': 'true',
+                'device_preset': 'Default',
+                'log_level': 'warn',
+            }.items(),
+            condition=IfCondition(LaunchConfiguration('front_camera_enabled')),
+        ),
         # 数字量 IO / 门锁：/dev/cart_485_port7 汇控 HK-8DO-8DI（38400 8N1 slave=1）
         # 通道1~4 对应遥控 A/B/C/D 门键；软件脉冲开锁（写1→pulse_ms→写0）
         Node(package='driver_gpio', executable='driver_gpio_hw', name='driver_gpio',
@@ -280,7 +315,31 @@ def generate_launch_description():
                  'pulse_ms': GPIO_PULSE_MS,
                  'cart_id': CART_ID,
              }]),
-        Node(package='driver_camera', executable='driver_camera_hw', name='driver_camera'),
+        # 鱼眼左相机：UVC 免驱（VID=05a3 PID=9230），用于左侧避障 + 手势识别
+        # 发布 /camera_fisheye_left/image_raw (bgr8) + /image_raw/compressed (jpeg) + /camera_info
+        # 算法团队（roto-algo 容器）订阅做两侧避障与招手停车识别
+        Node(package='driver_camera', executable='driver_camera_hw',
+             name='driver_camera_fisheye_left',
+             namespace='camera_fisheye_left',
+             parameters=[{
+                 'camera_device': '/dev/camera_fisheye_left',  # udev 语义别名（物理端口 3-1.4.4）
+                 'width': 1280,
+                 'height': 720,
+                 'fps': 30,                  # 硬件实测 ~10fps，按能力自适应
+                 'frame_id': 'camera_fisheye_left_link',
+             }]),
+        # 鱼眼右相机：UVC 免驱（VID=05a3 PID=9230），用于右侧避障 + 手势识别
+        # 发布 /camera_fisheye_right/image_raw (bgr8) + /image_raw/compressed (jpeg) + /camera_info
+        Node(package='driver_camera', executable='driver_camera_hw',
+             name='driver_camera_fisheye_right',
+             namespace='camera_fisheye_right',
+             parameters=[{
+                 'camera_device': '/dev/camera_fisheye_right',  # udev 语义别名（物理端口 3-1.4.5）
+                 'width': 1280,
+                 'height': 720,
+                 'fps': 30,
+                 'frame_id': 'camera_fisheye_right_link',
+             }]),
         Node(package='driver_chassis_rs485', executable='driver_chassis_hw', name='driver_chassis',
              parameters=[{
                  'serial_port': LaunchConfiguration('chassis_serial_port'),

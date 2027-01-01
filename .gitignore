@@ -16,3 +16,6 @@ __pycache__/
 
 # 运行时数据（SQLite 语音库、OTA 缓存等，通过 docker -v 挂载持久化，不入库）
 data/
+
+# OrbbecSDK x64 预编译库（RK3588 为 arm64，仅提交 arm64 版本）
+third_party/third_party_OrbbecSDK_ROS2/orbbec_camera/SDK/x64/
