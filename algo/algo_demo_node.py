@@ -110,6 +110,7 @@ class AlgoDemoNode(Node):
         c.angular_z = wz
         c.enable = True
         c.expire_at_ms = self.now_ms() + 500   # 500ms 有效，配合 20Hz 发布
+        c.seq = self.seq_                      # 会话内递增，驱动侧据此丢弃非递增帧
         self.seq_ += 1
         self.pub_cmd_.publish(c)
 

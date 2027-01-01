@@ -51,5 +51,8 @@ COPY . /opt/algo_ws
 # 这里只装 Python 依赖（若有 requirements.txt）。
 RUN if [ -f /opt/algo_ws/requirements.txt ]; then pip3 install -r /opt/algo_ws/requirements.txt; fi
 
-# 默认入口：启动算法 launch（算法团队自行维护 launch_algo.launch.py）
-CMD [ "bash", "-c", "source /opt/ros/humble/setup.bash && ros2 launch /opt/algo_ws/launch_algo.launch.py" ]
+# 默认入口：source ROS + 车端 robot_msgs → 启动算法 launch
+# 宿主 install 为 --symlink-install（前缀 /ws），包级 hook 是指向 /ws/build、/ws/src
+# 的绝对符号链接，故优先 source 同构挂载的 /ws/install；可重定位产物则回退 /opt/roto_ws。
+# docker_setup_algo.sh 以同一入口启动，避免 Dockerfile CMD 与脚本命令分叉。
+CMD [ "bash", "-c", "source /opt/ros/humble/setup.bash && if [ -f /ws/install/setup.bash ]; then source /ws/install/setup.bash; elif [ -f /opt/roto_ws/install/setup.bash ]; then source /opt/roto_ws/install/setup.bash; fi && exec ros2 launch /opt/algo_ws/launch_algo.launch.py" ]

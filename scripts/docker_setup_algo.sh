@@ -5,8 +5,9 @@
 # 与车端 roto-cart 容器完全解耦：
 #   - 算法容器用 host 网络 + ROS_DOMAIN_ID=0 + CycloneDDS，与车端容器同 DDS 域，
 #     topic 自动发现互通（/chassis/status、/auto/* 零配置可达）。
-#   - 算法消息类型（robot_msgs 的 CmdVel/ChassisStatus/AutoNavMode）通过挂载
-#     车端 install/ 目录获得，算法容器不重复编译车端代码。
+#   - 算法消息类型（robot_msgs 的 CmdVel/ChassisStatus/AutoNavMode）通过同构挂载
+#     车端工作区 /ws（含 symlink-install 的 install/build/src）获得，算法容器不重复
+#     编译车端代码。
 #   - 算法容器挂了 / 重启不影响车端 roto-cart；车端重启也不影响算法容器。
 #
 # 用法：
@@ -59,17 +60,22 @@ docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker rm "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 # host 网络 + 同 DDS 域：与车端容器 topic 自动互通
-# 挂载车端 install 目录：算法容器 source 后可 import robot_msgs
+# 关键：宿主 install 是 roto-builder 以 --symlink-install 在 /ws 前缀下构建的，
+#   包级 local_setup.bash 与 PYTHONPATH hook 是指向 /ws/build、/ws/src 的绝对
+#   符号链接，只挂 install 到 /opt/roto_ws 会导致链接悬空、robot_msgs 无法 import。
+#   因此把整个工作区以同构路径 /ws 只读挂入；/opt/roto_ws/install 保留用于将来
+#   可重定位（非 symlink-install）的独立产物。
+# 启动命令统一走镜像 CMD（ros2 launch launch_algo.launch.py），不再单独覆盖
 docker run -d --name "${CONTAINER_NAME}" \
   --network host \
   --restart=unless-stopped \
   -e ROS_DOMAIN_ID=0 \
   -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+  -v "${WORKSPACE_DIR}":/ws:ro \
   -v "${ALGO_DIR}":/opt/algo_ws \
   -v "${CARTE_INSTALL_DIR}":/opt/roto_ws/install:ro \
   -v /etc/localtime:/etc/localtime:ro \
-  "${IMAGE}" \
-  bash -c "source /opt/ros/humble/setup.bash && source /opt/roto_ws/install/setup.bash && python3 /opt/algo_ws/algo_demo_node.py"
+  "${IMAGE}"
 
 # ---- 3. 健康检查 ----
 echo "==> 等待节点启动（8s）"
@@ -85,7 +91,7 @@ cat <<EOF
 
 算法容器已启动：${CONTAINER_NAME}
 - DDS 互通  : host 网络 + ROS_DOMAIN_ID=0 + CycloneDDS（与车端同域）
-- 消息类型  : 挂载车端 install（只读），import robot_msgs
+- 消息类型  : 同构挂载车端工作区到 /ws（symlink-install 产物），import robot_msgs
 - 实时日志  : docker logs -f ${CONTAINER_NAME}
 - 验证链路  :
     1. 车端容器需已运行（roto-builder）且 app_auto_nav 已启用
@@ -93,6 +99,7 @@ cat <<EOF
     2. 本 demo 启动即发 ARM 请求 → /auto/mode_cmd
     3. 算法发 /auto/cmd_vel（0.3m/s 前进 + 超声波避障）
 - 替换算法  : 把 algo_demo_node.py 换成你的感知/规划/控制节点，
-              或改用 launch_algo.launch.py（需先做成 ROS2 包）
+              并在 launch_algo.launch.py 的 ExecuteProcess 中登记即可
+              （独立 Python 脚本无需做成 ROS2 包）
 - 停止算法  : STOP=1 bash scripts/docker_setup_algo.sh
 EOF
